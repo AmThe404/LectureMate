@@ -211,6 +211,13 @@ class NoteDetailBrowserTests(unittest.TestCase):
 
     def _assert_preview_fits(self, image):
         expect(image).to_be_visible()
+        # The viewport can change before ResizeObserver fits the image to the new stage size.
+        image.page.wait_for_function("""image => {
+            const stage = image.parentElement;
+            const expectedWidth = Math.min(stage.clientWidth,
+                stage.clientHeight * image.naturalWidth / image.naturalHeight);
+            return Math.abs(image.getBoundingClientRect().width - expectedWidth) <= 1;
+        }""", arg=image.element_handle(), timeout=3000)
         box = image.bounding_box()
         width = image.page.evaluate("document.documentElement.getBoundingClientRect().width")
         ratio = image.evaluate("image => image.naturalWidth / image.naturalHeight")
