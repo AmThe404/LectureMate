@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "LectureMate Look 助手",
+  "version": "1.0.0",
+  "minimum_chrome_version": "106",
+  "description": "识别 Look 正式回放播放器加载的 MP4，保存已获许可的录像。",
+  "permissions": ["webRequest", "storage"],
+  "host_permissions": ["https://look.tongji.edu.cn/*"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    {
+      "matches": ["https://look.tongji.edu.cn/livingroom*"],
+      "js": ["media.js", "content.js"]
+    },
+    {
+      "matches": ["http://127.0.0.1/*", "http://localhost/*"],
+      "js": ["media.js", "content.js"]
+    }
+  ]
+}

@@ -1,0 +1,2 @@
+"""LectureMate application services."""
+

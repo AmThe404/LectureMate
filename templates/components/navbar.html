@@ -1,0 +1,123 @@
+<header class="app-navbar" data-audio-max-bytes="{{ audio_max_bytes }}" data-audio-max-seconds="{{ audio_max_seconds }}">
+  <a class="app-navbar__brand" href="/">LectureMate</a>
+  {% if session.get('user_id') and session.get('username') %}
+  <nav class="app-navbar__menu" aria-label="主导航">
+    <a class="app-navbar__link{% if active_page == 'index' %} app-navbar__link--active{% endif %}" href="/">本地音频上传</a>
+    <a class="app-navbar__link{% if active_page == 'look' %} app-navbar__link--active{% endif %}" href="/look">同济 Look</a>
+    <a class="app-navbar__link{% if active_page == 'notes' %} app-navbar__link--active{% endif %}" href="/notes">我的笔记</a>
+  </nav>
+  <div class="app-navbar__right">
+    <button class="app-navbar__link agent-nav-toggle" type="button" data-agent-open aria-haspopup="dialog" aria-expanded="false" aria-controls="agentPanel">学习助手</button>
+    <div class="task-center" data-task-center data-authenticated="true">
+      <button class="app-navbar__link task-center-toggle" type="button" aria-expanded="false" aria-controls="taskCenterPanel">
+        任务
+      </button>
+      <section id="taskCenterPanel" class="task-center-panel" aria-label="后台任务" hidden>
+        <div class="task-center-heading">
+          <h2>后台任务</h2>
+          <div data-task-header-actions></div>
+        </div>
+        <div data-task-list class="task-center-list"></div>
+      </section>
+    </div>
+    <div class="auth-nav" data-auth-nav>
+      <div class="auth-account">
+        <button class="current-user account-toggle" type="button" aria-expanded="false" aria-haspopup="menu">
+          <strong data-current-user>{{ session.get('display_name') or session.get('username') }}</strong><span aria-hidden="true">▾</span>
+        </button>
+        <div class="account-menu" role="menu" hidden>
+          <a class="app-navbar__link{% if active_page == 'tongji_accounts' %} app-navbar__link--active{% endif %}" href="/settings/tongji-accounts">同济账号</a>
+          <a class="app-navbar__link{% if active_page == 'llm_settings' %} app-navbar__link--active{% endif %}" href="/settings/llm">模型设置</a>
+          <div id="settingsPopover" class="settings-popover" hidden>
+            <label class="field compact-field">
+              <span>主题</span>
+              <select class="input" data-setting="theme">
+                <option value="light">浅色</option>
+                <option value="dark">深色</option>
+                <option value="system">跟随系统</option>
+              </select>
+            </label>
+            <label class="field compact-field">
+              <span>字体</span>
+              <select class="input" data-setting="fontFamily">
+                <option value="system">系统默认</option>
+                <option value="serif">宋体</option>
+                <option value="mono">等宽</option>
+              </select>
+            </label>
+            <label class="field compact-field">
+              <span>字号</span>
+              <select class="input" data-setting="fontSize">
+                <option value="small">小</option>
+                <option value="medium">中</option>
+                <option value="large">大</option>
+              </select>
+            </label>
+          </div>
+          <div class="account-menu-divider" role="separator"></div>
+          <button class="account-menu-item auth-cleanup-button" type="button" role="menuitem" data-idle-text="清理未使用音频" data-loading-text="清理中...">清理未使用音频</button>
+          <div class="account-menu-divider" role="separator"></div>
+          <button class="account-menu-item auth-logout-button" type="button" role="menuitem">退出登录</button>
+          <div class="account-menu-status" data-cleanup-status hidden></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  {% endif %}
+</header>
+{% if session.get('user_id') and session.get('username') %}
+<script>window.__lectureMateCsrfToken = {{ csrf_token() | tojson }};</script>
+<script src="{{ url_for('static', filename='js/csrf.js') }}"></script>
+<div class="agent-backdrop" data-agent-backdrop hidden></div>
+<section id="agentPanel" class="agent-panel" role="dialog" aria-modal="true" aria-label="学习助手" data-agent-panel
+         data-agent-user="{{ session.get('user_id') }}" data-agent-runtime="{{ agent_runtime_id }}" hidden>
+  <div class="agent-panel__header">
+    <h2>学习助手</h2>
+    <div class="agent-panel__actions">
+      <button class="agent-panel__action" type="button" data-agent-new aria-label="新建对话" title="新建">新建</button>
+      <button class="agent-panel__action" type="button" data-agent-close aria-label="关闭学习助手" title="关闭学习助手">关闭</button>
+    </div>
+  </div>
+  <div class="agent-panel__messages" data-agent-messages role="log" aria-live="polite" aria-relevant="additions">
+    <div class="agent-panel__welcome" data-agent-welcome>
+      <span class="agent-panel__welcome-icon" aria-hidden="true"></span>
+      <h3>想查什么？</h3>
+      <p>例如，帮我找一下最近的课堂笔记。</p>
+    </div>
+  </div>
+  <div class="agent-panel__status" data-agent-status role="status" aria-live="polite" hidden></div>
+  <div class="agent-panel__voice-row" data-agent-voice-row hidden>
+    <div class="agent-panel__voice-indicator">
+      <span data-agent-voice-status role="status"></span>
+      <span class="agent-panel__voice-duration" data-agent-voice-duration aria-hidden="true" hidden></span>
+    </div>
+    <button class="agent-panel__voice-cancel" type="button" data-agent-cancel aria-label="取消录音">取消</button>
+  </div>
+  <form class="agent-panel__composer" data-agent-form>
+    <label for="agentInput" class="sr-only">输入给学习助手的问题</label>
+    <textarea id="agentInput" data-agent-input rows="1" maxlength="{{ agent_max_input_characters }}" placeholder="向学习助手提问..." required></textarea>
+    <div class="agent-panel__composer-actions">
+      <button class="agent-panel__mic composer-submit" type="button" data-agent-record aria-label="开始录音" title="语音输入">
+        <svg class="composer-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <g class="agent-panel__mic-icon">
+            <path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z"></path>
+            <path d="M5 11a7 7 0 0 0 14 0"></path>
+            <path d="M12 18v3"></path>
+            <path d="M8 21h8"></path>
+          </g>
+          <rect class="agent-panel__stop-icon" x="6" y="6" width="12" height="12" rx="2"></rect>
+        </svg>
+      </button>
+      <button class="agent-panel__send" type="submit" data-agent-send aria-label="发送" title="发送">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h15m-6-6 6 6-6 6"/></svg>
+      </button>
+    </div>
+  </form>
+</section>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.css">
+<script src="{{ url_for('static', filename='js/task_center.js', v='review-stages-v2') }}"></script>
+<script src="{{ url_for('static', filename='vendor/jsdiff/diff-8.0.3.min.js') }}"></script>
+<script src="{{ url_for('static', filename='js/rewrite_diff.js') }}"></script>
+<script src="{{ url_for('static', filename='js/markdown_math.js') }}"></script>
+<script src="{{ url_for('static', filename='js/agent_panel.js', v='agent-voice-controls-v1') }}"></script>
+{% endif %}

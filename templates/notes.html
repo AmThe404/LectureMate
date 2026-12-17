@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>我的笔记 - LectureMate</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css', v='agent-ui-v3') }}">
+</head>
+<body data-page="notes"{% if note_id %} data-note-id="{{ note_id }}"{% endif %}>
+  {% include "components/navbar.html" %}
+
+  <main class="shell">
+    <section class="page-heading notes-page-heading">
+      <div>
+        <h1>我的笔记</h1>
+      </div>
+      <a class="button primary" href="/notes/new">+ 新建笔记</a>
+    </section>
+
+    <section class="panel collection-panel notes-control-panel">
+      <div class="collection-bar" aria-label="笔记分类工具栏">
+        <button id="allNotesButton" class="collection-tab" type="button">全部</button>
+        <button id="lookNotesButton" class="collection-tab" type="button">课堂笔记</button>
+        <button id="manualNotesButton" class="collection-tab" type="button">手动笔记</button>
+        <button id="foldersToggleButton" class="collection-tab active" type="button" aria-expanded="false" aria-controls="folderShelf">文件夹</button>
+        <div class="collection-bar-spacer"></div>
+        <div class="collection-action">
+          <button id="createFolderToggleButton" class="collection-icon-button" type="button" aria-expanded="false" aria-controls="createFolderPanel" title="新建文件夹">
+            <svg class="collection-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 5v14"></path>
+              <path d="M5 12h14"></path>
+            </svg>
+          </button>
+          <div id="createFolderPanel" class="collection-popover floating-popover" hidden>
+            <form id="folderCreateForm" class="folder-create-form">
+              <input id="folderNameInput" class="input" type="text" maxlength="30" placeholder="新建文件夹">
+              <button id="createFolderButton" class="button primary" type="submit" data-idle-text="新建" data-loading-text="新建中...">新建</button>
+              <button id="cancelFolderEditButton" class="button" type="button" hidden>取消</button>
+            </form>
+          </div>
+        </div>
+        <div class="collection-action">
+          <button id="searchToggleButton" class="collection-icon-button" type="button" aria-expanded="false" aria-controls="searchPanel" title="搜索笔记">
+            <svg class="collection-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="11" cy="11" r="7"></circle>
+              <path d="m16.5 16.5 4 4"></path>
+            </svg>
+          </button>
+          <div id="searchPanel" class="collection-popover floating-popover" hidden>
+            <form id="searchForm" class="search-row collection-search-row">
+              <input id="searchInput" class="input" type="search" placeholder="搜索标题、标签或正文">
+              <button class="button primary" type="submit">搜索</button>
+              <button id="clearSearchButton" class="button" type="button">清空</button>
+            </form>
+          </div>
+        </div>
+        <div class="collection-action">
+          <button id="sortToggleButton" class="collection-icon-button" type="button" aria-expanded="false" aria-controls="sortPanel" title="排序">
+            <svg class="collection-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M4 7h12"></path>
+              <path d="M4 12h8"></path>
+              <path d="M4 17h4"></path>
+              <path d="m18 15 2 2 2-2"></path>
+              <path d="M20 6v11"></path>
+            </svg>
+          </button>
+          <div id="sortPanel" class="collection-popover floating-popover" hidden>
+            <div class="sort-controls" aria-label="排序方式">
+              <label class="field compact-field sort-field">
+                <span>排序字段</span>
+                <select id="sortFieldSelect" class="input">
+                  <option value="updated_at">修改时间</option>
+                  <option value="created_at">创建时间</option>
+                </select>
+              </label>
+              <label class="field compact-field sort-field">
+                <span>排序方向</span>
+                <select id="sortDirectionSelect" class="input">
+                  <option value="desc">降序</option>
+                  <option value="asc">升序</option>
+                </select>
+              </label>
+            </div>
+          </div>
+        </div>
+        <div class="collection-view-switch" aria-label="卡片列表">
+          <button class="collection-view-button" type="button" data-view-mode="card" title="卡片">
+            <svg class="collection-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="4" y="4" width="7" height="7" rx="1.5"></rect>
+              <rect x="13" y="4" width="7" height="7" rx="1.5"></rect>
+              <rect x="4" y="13" width="7" height="7" rx="1.5"></rect>
+              <rect x="13" y="13" width="7" height="7" rx="1.5"></rect>
+            </svg>
+          </button>
+          <button class="collection-view-button" type="button" data-view-mode="list" title="列表">
+            <svg class="collection-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M8 6h12"></path>
+              <path d="M8 12h12"></path>
+              <path d="M8 18h12"></path>
+              <path d="M4 6h.01"></path>
+              <path d="M4 12h.01"></path>
+              <path d="M4 18h.01"></path>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div id="folderShelf" class="collection-folder-shelf" hidden>
+        <div id="folderList" class="folder-list" aria-label="文件夹筛选"></div>
+      </div>
+
+      <div id="folderMessage" class="message" hidden></div>
+      <div id="notesMessage" class="message" hidden></div>
+    </section>
+
+    <div id="folderBreadcrumb" class="folder-breadcrumb" hidden>
+      <button id="folderBackButton" class="folder-back-button" type="button" title="返回文件夹">
+        <svg class="collection-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="m15 18-6-6 6-6"></path>
+        </svg>
+      </button>
+      <span id="folderBreadcrumbName"></span>
+    </div>
+
+    <section id="notesList" class="notes-grid" aria-live="polite"></section>
+
+    <section id="noteDetail" class="panel detail-panel" hidden>
+      <div class="section-row">
+        <h2 id="detailTitle">笔记详情</h2>
+        <div class="actions">
+          <button id="analyzeDetailButton" class="button" type="button" data-idle-text="生成课堂分析" data-loading-text="分析中...">生成课堂分析</button>
+          <a id="detailEditLink" class="button" href="/edit">编辑笔记</a>
+          <a class="button" href="/notes">返回列表</a>
+        </div>
+      </div>
+      <p id="detailMeta" class="muted"></p>
+      <div id="detailTags" class="tags"></div>
+      <section id="detailAudioPanel" class="detail-audio-panel" hidden>
+        <div class="detail-audio-heading">
+          <strong>来源音频</strong>
+          <span id="detailSyncStatus" class="detail-sync-status" hidden>同步高亮已启用</span>
+        </div>
+        <audio id="detailAudioPlayer" class="detail-audio-player" controls preload="metadata"></audio>
+      </section>
+      <pre id="detailContent" class="detail-content"></pre>
+      <section id="detailAnalysis" class="detail-analysis-panel" hidden></section>
+      <div id="detailMessage" class="message detail-message-bottom" hidden></div>
+    </section>
+  </main>
+
+  <script src="{{ url_for('static', filename='js/notification_presentation.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/main.js') }}"></script>
+</body>
+</html>

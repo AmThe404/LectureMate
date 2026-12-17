@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>注册 - LectureMate</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css', v='agent-ui-v3') }}">
+</head>
+<body data-page="register">
+  {% include "components/navbar.html" %}
+
+  <main class="shell auth-shell">
+    <section class="auth-card">
+      <div class="page-heading auth-heading">
+        <h1>注册语音笔记</h1>
+      </div>
+
+      <form id="registerForm" class="stack">
+        <label class="field">
+          <span>用户名</span>
+          <input id="registerUsername" class="input" type="text" autocomplete="username" placeholder="请输入用户名">
+        </label>
+
+        <label class="field">
+          <span>昵称</span>
+          <input id="registerDisplayName" class="input" type="text" autocomplete="name" placeholder="可选，默认同用户名">
+        </label>
+
+        <label class="field">
+          <span>密码</span>
+          <input id="registerPassword" class="input" type="password" autocomplete="new-password" placeholder="至少 6 位">
+        </label>
+
+        <button id="registerButton" class="button primary" type="submit" data-idle-text="注册" data-loading-text="注册中...">注册</button>
+      </form>
+
+      <p class="auth-switch">已有账号？<a href="/login">返回登录</a></p>
+      <div id="registerMessage" class="message" hidden></div>
+    </section>
+  </main>
+
+  <script src="{{ url_for('static', filename='js/main.js') }}"></script>
+</body>
+</html>

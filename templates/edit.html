@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>编辑语音笔记 - LectureMate</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css', v='agent-ui-v3') }}">
+</head>
+<body data-page="edit"{% if create_mode %} data-create-mode="true"{% endif %}>
+  {% include "components/navbar.html" %}
+
+  <main class="shell narrow">
+    <section class="page-heading">
+      <h1>编辑语音笔记</h1>
+    </section>
+
+    <section class="panel">
+      <form id="noteForm" class="stack">
+        <input id="noteId" type="hidden">
+        <input id="sourceAudio" type="hidden">
+
+        <div class="metadata-launch-row">
+          <button id="metadataToggleButton" class="button metadata-toggle-button" type="button" aria-expanded="false" aria-controls="metadataPanel">
+            <svg class="metadata-toggle-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 3l1.5 4.5L18 9l-4.5 1.5L12 15l-1.5-4.5L6 9l4.5-1.5L12 3Z"></path>
+              <path d="M19 14l.8 2.2L22 17l-2.2.8L19 20l-.8-2.2L16 17l2.2-.8L19 14Z"></path>
+              <path d="M5 13l.7 1.8L7.5 15.5l-1.8.7L5 18l-.7-1.8-1.8-.7 1.8-.7L5 13Z"></path>
+            </svg>
+            <span>智能整理</span>
+          </button>
+        </div>
+
+        <section id="metadataPanel" class="metadata-panel" aria-label="生成标题和标签" hidden>
+          <div class="metadata-toolbar">
+            <div class="metadata-heading">
+              <strong>标题与标签</strong>
+            </div>
+            <div class="metadata-actions">
+              <button id="generateMetadataButton" class="button metadata-generate-button" type="button" data-idle-text="生成标题/标签" data-loading-text="生成中...">生成标题/标签</button>
+              <button id="applyMetadataButton" class="button primary metadata-apply-button" type="button" hidden>应用</button>
+              <button id="cancelMetadataButton" class="button metadata-cancel-button" type="button" hidden>取消</button>
+              <button id="metadataCloseButton" class="button metadata-close-button" type="button">收起</button>
+            </div>
+          </div>
+
+          <label class="field">
+            <span>笔记标题</span>
+            <input id="noteTitle" class="input" type="text" placeholder="请输入笔记标题">
+          </label>
+
+          <label class="field">
+            <span>标签</span>
+            <input id="noteTags" class="input" type="text" placeholder="多个标签用逗号分隔，例如：课堂,会议">
+          </label>
+
+          <div id="metadataPreview" class="metadata-preview" hidden></div>
+          <div id="metadataMessage" class="message metadata-message" hidden></div>
+        </section>
+
+        <label class="field">
+          <span>所属文件夹</span>
+          <select id="noteFolder" class="input">
+            <option value="">未分类</option>
+          </select>
+        </label>
+
+        <div class="field note-content-field">
+          <span>笔记正文</span>
+          <div class="note-editor-shell">
+            <div id="noteEditor" class="note-editor" contenteditable="true" role="textbox" aria-multiline="true" data-placeholder="请输入或粘贴转写内容"></div>
+          </div>
+          <textarea id="noteContent" hidden></textarea>
+        </div>
+
+        <div class="actions">
+          <button id="saveNoteButton" class="button primary" type="submit" data-idle-text="保存笔记" data-loading-text="保存中...">保存笔记</button>
+          <div class="export-menu-wrap">
+            <button id="exportEditButton" class="button" type="button" aria-expanded="false" aria-controls="editExportMenu">导出</button>
+            <div id="editExportMenu" class="export-menu" hidden>
+              <button type="button" data-edit-export-format="txt">导出 txt</button>
+              <button type="button" data-edit-export-format="pdf">导出 pdf</button>
+              <button type="button" data-edit-export-format="docx">导出 word</button>
+            </div>
+          </div>
+          <a class="button" href="/notes">查看历史笔记</a>
+        </div>
+      </form>
+      <div id="noteMessage" class="message" hidden></div>
+      <div id="noteConflictRecovery" class="message warning" role="status" hidden>
+        当前输入仍保留。可先导出草稿，或另存到本页会话后加载最新笔记。
+        <button id="reloadLatestNote" class="button" type="button">另存草稿并加载最新</button>
+      </div>
+      <button id="restoreConflictDraft" class="button" type="button" hidden>恢复刚才的编辑草稿</button>
+    </section>
+  </main>
+
+  <script src="{{ url_for('static', filename='js/note_selection.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/main.js') }}"></script>
+</body>
+</html>

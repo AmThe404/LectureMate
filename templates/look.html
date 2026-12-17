@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>同济 Look 课程 - LectureMate</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css', v='look-course-layout-v3') }}">
+</head>
+<body data-page="look" data-look-runtime="{{ look_runtime_id or '' }}">
+  {% include "components/navbar.html" %}
+
+  <main class="shell">
+    <header class="page-heading look-page-heading">
+      <h1>同济 Look 课程</h1>
+      <a id="lookSearchOfficial" class="button" href="https://look.tongji.edu.cn/searchContent"
+         target="_blank" rel="noopener noreferrer" aria-label="Look 官网（在新标签页打开）">Look 官网</a>
+    </header>
+
+    <section class="panel" aria-labelledby="lookSearchHeading">
+      <h2 id="lookSearchHeading">查找课程</h2>
+      <form id="lookSearch" class="look-search-form" method="get" target="_blank"
+            action="https://look.tongji.edu.cn/searchContent">
+        <input type="hidden" name="trans" value="">
+        <input type="hidden" name="page" value="1">
+        <input type="hidden" name="tenant_code" value="222">
+        <input class="input" type="search" name="title" aria-label="课程名" placeholder="输入课程名"
+               maxlength="60" required pattern=".*\S.*">
+        <input class="input" type="search" name="realname" aria-label="授课教师"
+               placeholder="授课教师（可选）" maxlength="60">
+        <select id="lookSearchTerm" class="input" aria-label="选择学期" disabled required>
+          <option value="">正在加载学期…</option>
+        </select>
+        <button class="button primary" type="submit">搜索课程</button>
+      </form>
+      <noscript>
+        <p class="message info">JavaScript 未加载，提交后会在 Look 官网搜索。</p>
+      </noscript>
+      <div id="lookSearchState" class="message" role="status" hidden></div>
+      <div id="lookSearchFollowState" class="message error" role="status" hidden></div>
+      <div id="lookSearchSummary" class="look-search-summary" role="status" hidden>
+        <h3 id="lookSearchCount"></h3>
+      </div>
+      <div id="lookSearchResults" class="look-course-list" aria-live="polite" hidden></div>
+      <div id="lookSearchPager" class="look-search-pager" hidden>
+        <button id="lookSearchPrevious" class="button" type="button" disabled>‹ 上一页</button>
+        <span id="lookSearchPage" class="muted"></span>
+        <button id="lookSearchNext" class="button" type="button" disabled>下一页 ›</button>
+      </div>
+    </section>
+
+    <section class="panel look-follows-panel" id="lookFollowsPanel" aria-labelledby="lookFollowsHeading" hidden>
+      <h2 id="lookFollowsHeading">关注课程</h2>
+      <div id="lookFollows" class="look-course-list"></div>
+      <div id="lookFollowsState" class="message error" role="status" hidden></div>
+    </section>
+
+    <section class="panel look-courses-panel" id="lookCoursesPanel" hidden>
+      <div id="lookAccountReady" class="look-account-toolbar" hidden>
+        <p id="lookCurrentAccount"></p>
+        <button id="lookLoadCourses" class="button primary" type="button">获取课程</button>
+      </div>
+      <div id="lookAccountState" class="stack" aria-live="polite"></div>
+      <div id="lookCourseListSection" class="look-course-list" hidden>
+        <div class="look-course-list-heading">
+          <h2>课程列表</h2>
+          <label class="look-semester-filter">学期
+            <select id="lookSemester" aria-label="选择课程学期" disabled>
+              <option value="">全部学期</option>
+            </select>
+          </label>
+        </div>
+        <div id="lookCourses" class="stack"></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="{{ url_for('static', filename='js/main.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/look_lecture_presentation.js', v='replay-status-v2') }}"></script>
+  <script id="lookInitialSearchTerms" type="application/json">{{ initial_search_terms | tojson }}</script>
+  <script src="{{ url_for('static', filename='js/look.js', v='look-search-terms-v1') }}"></script>
+</body>
+</html>

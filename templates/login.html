@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>登录 - LectureMate</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css', v='agent-ui-v3') }}">
+</head>
+<body data-page="login">
+  {% include "components/navbar.html" %}
+
+  <main class="shell auth-shell">
+    <section class="auth-card">
+      <div class="page-heading auth-heading">
+        <h1>登录语音笔记</h1>
+      </div>
+
+      <form id="loginForm" class="stack">
+        <label class="field">
+          <span>用户名</span>
+          <input id="loginUsername" class="input" type="text" autocomplete="username" placeholder="请输入用户名">
+        </label>
+
+        <label class="field">
+          <span>密码</span>
+          <input id="loginPassword" class="input" type="password" autocomplete="current-password" placeholder="请输入密码">
+        </label>
+
+        <button id="loginButton" class="button primary" type="submit" data-idle-text="登录" data-loading-text="登录中...">登录</button>
+      </form>
+
+      <p class="auth-switch">还没有账号？<a href="/register">立即注册</a></p>
+      <div id="loginMessage" class="message" hidden></div>
+    </section>
+  </main>
+
+  <script src="{{ url_for('static', filename='js/main.js') }}"></script>
+</body>
+</html>

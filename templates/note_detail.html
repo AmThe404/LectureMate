@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ '课程复习提纲' if review_url else '笔记详情' }} - LectureMate</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css', v='notice-cards') }}">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.css">
+</head>
+<body data-page="note-detail" {% if review_url %}data-review-url="{{ review_url }}"{% else %}data-note-id="{{ note_id }}"{% endif %}>
+  {% include "components/navbar.html" %}
+  <main class="shell">
+    <div id="noteDetailState" class="message" aria-live="polite" hidden></div>
+    {% if not review_url %}
+    <section id="noteAudioSection" class="panel detail-audio-panel" hidden>
+      <div class="detail-audio-heading"><strong>来源音频</strong><a id="noteAudioLink" class="button" target="_blank" rel="noopener">打开音频</a></div>
+      <audio id="noteAudioPlayer" class="detail-audio-player" controls preload="metadata"></audio>
+    </section>
+    <div id="noteAudioMissing" class="message warning" hidden>原始音频文件已不存在。</div>
+    <article id="manualNoteDetail" class="panel" hidden>
+      <div class="note-detail-title-row">
+        <h1 id="manualNoteTitle"></h1>
+        <div class="note-detail-actions">
+          <a id="manualEditLink" class="button">编辑</a>
+          <a class="button" href="/notes">返回</a>
+        </div>
+      </div>
+      <div id="manualNoteTags" class="tags"></div>
+      <pre id="manualNoteContent" class="detail-content"></pre>
+    </article>
+    {% endif %}
+    <article id="lookNoteDetail"{% if not review_url %} hidden{% endif %}>
+      <section class="page-heading look-note-heading">
+        <div class="look-note-title">
+          {% if review_url %}
+          <h1 id="lookNoteTitle">课程复习提纲</h1>
+          {% else %}
+          <p class="eyebrow">课堂笔记</p>
+          <h1 id="lookNoteTitle"></h1>
+          {% endif %}
+          <p id="lookNoteMeta" class="muted"{% if review_url %} hidden{% endif %}></p>
+        </div>
+        <div class="note-detail-actions">
+          {% if review_url %}
+          <button id="reviewExportButton" class="button" type="button" disabled>导出</button>
+          <a class="button" href="{{ course_url }}">返回</a>
+          {% else %}
+          <a id="lookEditLink" class="button">编辑</a>
+          <button id="lookExportButton" class="button" type="button" aria-label="导出课程资料" title="导出课程资料">导出</button>
+          <a id="lookReturnLink" class="button" href="/notes">返回</a>
+          {% endif %}
+        </div>
+      </section>
+      {% if not review_url %}
+      <section id="lookAnalysisSection" class="panel" hidden><h2>课堂分析</h2><div id="lookAnalysis" class="stack"></div></section>
+      <section id="lookNoticesSection" class="panel" hidden><h2>重要通知</h2><div id="lookNotices" class="stack"></div></section>
+      {% endif %}
+      <section class="panel"{% if review_url %} id="reviewBody" hidden{% endif %}>{% if not review_url %}<h2>课堂笔记</h2>{% endif %}<div id="lookMarkdown" class="markdown-content"></div></section>
+      {% if review_url %}
+      <section id="noteReviewReferences" class="panel" hidden><h2>来源笔记</h2><ol></ol></section>
+      {% else %}
+      <section id="lookSlidesSection" class="panel" hidden><h2 id="lookSlidesTitle">幻灯片</h2><div id="lookSlides" class="look-slides"></div></section>
+      <div id="lookExportState" class="message" role="status" aria-live="polite" hidden></div>
+      {% endif %}
+    </article>
+  </main>
+  {% if not review_url %}
+  <dialog id="lookSlidePreview" class="slide-preview" aria-label="课件截图预览">
+    <div class="slide-preview__tools" role="group" aria-label="预览操作">
+      <button class="slide-preview__button" type="button" data-preview-zoom-out aria-label="缩小" title="缩小">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/></svg>
+      </button>
+      <output class="slide-preview__zoom" aria-label="当前缩放比例">100%</output>
+      <button class="slide-preview__button" type="button" data-preview-zoom-in aria-label="放大" title="放大">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-7-7v14"/></svg>
+      </button>
+      <button class="slide-preview__button" type="button" data-preview-reset aria-label="重置缩放" title="适应屏幕">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/></svg>
+      </button>
+      <button class="slide-preview__button slide-preview__close" type="button" aria-label="关闭预览" title="关闭预览" autofocus>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <div class="slide-preview__stage">
+      <span class="slide-preview__status" role="status" hidden></span>
+    </div>
+    <button class="slide-preview__button slide-preview__previous" type="button" aria-label="上一张" title="上一张">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>
+    </button>
+    <button class="slide-preview__button slide-preview__next" type="button" aria-label="下一张" title="下一张">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+    </button>
+    <span class="slide-preview__count" role="status"></span>
+  </dialog>
+  {% endif %}
+  <script src="https://cdn.jsdelivr.net/npm/marked@15.0.12/lib/marked.umd.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.js"></script>
+  <script src="{{ url_for('static', filename='js/markdown_math.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/notification_presentation.js', v='notice-cards') }}"></script>
+  <script src="{{ url_for('static', filename='js/main.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/note_selection.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/note_detail.js', v='note-detail-v4') }}"></script>
+</body>
+</html>

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>课程课次 - LectureMate</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css', v='look-lecture-actions-v1') }}">
+</head>
+<body data-page="look" data-course-id="{{ course_id }}" data-look-source="{{ look_source or '' }}"
+      data-account-id="{{ page_account_id or '' }}"
+      data-replay-enabled="{{ 'true' if search_replay_enabled else 'false' }}"
+      data-processing-enabled="{{ 'true' if search_processing_enabled else 'false' }}">
+  {% include "components/navbar.html" %}
+
+  <main class="shell">
+    <section class="page-heading look-course-heading">
+      <div class="look-course-title-row">
+        <h1 id="lookCourseName">{{ (initial_snapshot.courses | selectattr('id', 'equalto', course_id) | list | first or {}).name or '课程课次' }}</h1>
+        <a class="button look-course-back" href="/look">{% if look_source == 'search' %}← 返回课程搜索{% else %}← 返回课程列表{% endif %}</a>
+      </div>
+      <p id="lookCourseTeacher" class="muted">{% set initial_course = initial_snapshot.courses | selectattr('id', 'equalto', course_id) | list | first %}{% if initial_course and initial_course.teacher %}授课教师：{{ initial_course.teacher }}{% endif %}</p>
+    </section>
+
+    <section class="panel look-lecture-panel" aria-labelledby="lookLecturesTitle">
+      <div class="look-lecture-toolbar">
+        <h2 id="lookLecturesTitle">课次列表</h2>
+        <div class="look-review-controls" {% if look_source == 'search' %}hidden{% endif %}>
+          <button id="lookReviewSelectAll" class="button" type="button" disabled>全选</button>
+          <button id="lookReviewGenerate" class="button primary" type="button"
+                  aria-describedby="lookReviewSelection" disabled>生成复习提纲</button>
+          <a id="lookReviewLink" class="button" hidden>查看提纲</a>
+          <button id="lookReviewLinkUnavailable" class="button" type="button" disabled>查看提纲</button>
+          <p id="lookReviewCoverage" class="muted look-review-coverage" hidden></p>
+        </div>
+        <button id="lookRefreshLectures" class="button" type="button">刷新状态</button>
+      </div>
+      <p id="lookReviewAvailability" class="muted look-review-availability" role="status" hidden></p>
+      <p id="lookReviewSelection" class="sr-only" aria-live="polite">选择有笔记的课次。</p>
+      <div id="lookLectureState" class="message" aria-live="polite" hidden></div>
+      <div id="lookReviewStatus" class="message" role="status" hidden></div>
+      <div id="lookReviewTask" class="section-row look-review-task" hidden>
+        <span id="lookReviewProgress" role="status"></span>
+        <button id="lookReviewRetry" class="button" type="button" hidden>重试提纲任务</button>
+      </div>
+      <div id="lookLectures" class="look-lecture-list" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <script id="lookInitialSnapshot" type="application/json">{{ initial_snapshot | tojson }}</script>
+  <script src="{{ url_for('static', filename='js/main.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/look_lecture_presentation.js', v='lecture-title-v3') }}"></script>
+  <script src="{{ url_for('static', filename='js/look_course.js', v='course-review-state-v2') }}"></script>
+</body>
+</html>

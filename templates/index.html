@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>本地音频上传 - LectureMate</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css', v='agent-ui-v3') }}">
+</head>
+<body data-page="index">
+  {% include "components/navbar.html" %}
+
+  <main class="shell">
+    <section class="page-heading">
+      <h1>本地音频上传</h1>
+    </section>
+
+    <section class="composer-panel" aria-label="本地音频上传入口">
+      <h2>上传课堂音频</h2>
+      <form id="transcribeForm" class="composer-shell">
+        <label class="composer-upload" title="上传音频">
+          <input id="audioInput" name="audio" type="file" accept=".mp3,.wav,.m4a,.webm,.ogg,.aac,.flac,audio/*">
+          <span aria-hidden="true">+</span>
+        </label>
+
+        <div class="composer-copy">
+          <p id="fileName">选择要上传的本地音频文件</p>
+          <div class="composer-meta">
+            <button id="voiceResetButton" class="composer-text-button" type="button" hidden>重新输入</button>
+          </div>
+        </div>
+
+        <button id="voiceButton" class="composer-submit" type="button" aria-pressed="false" aria-label="开始录音" title="开始录音">
+          <svg class="composer-icon wave-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M5 10v4"></path>
+            <path d="M9 7v10"></path>
+            <path d="M13 5v14"></path>
+            <path d="M17 8v8"></path>
+            <path d="M21 11v2"></path>
+          </svg>
+          <span id="voiceButtonText" class="sr-only">开始录音</span>
+        </button>
+      </form>
+      <div class="composer-feedback">
+        <div id="uploadMessage" class="message composer-message" hidden></div>
+        <div id="voiceMessage" class="message composer-message" role="status" aria-live="polite" hidden></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="section-row">
+        <h2>转写结果</h2>
+        <button id="goEditButton" class="button" type="button" disabled>编辑为笔记</button>
+      </div>
+      <textarea id="transcriptText" class="textarea" rows="10" aria-label="转写结果" placeholder="转写结果会显示在这里，可直接编辑。"></textarea>
+    </section>
+  </main>
+
+  <script src="{{ url_for('static', filename='js/main.js') }}"></script>
+</body>
+</html>

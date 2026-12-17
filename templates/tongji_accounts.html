@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>同济账号管理 - LectureMate</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css', v='agent-ui-v3') }}">
+</head>
+<body data-page="tongji-accounts">
+  {% include "components/navbar.html" %}
+
+  <main class="shell">
+    <section class="page-heading">
+      <h1>同济账号管理</h1>
+    </section>
+
+    <section class="panel">
+      <h2>已绑定账号</h2>
+      <div id="tongjiAccountList" class="stack" aria-live="polite"></div>
+      <p id="tongjiAccountEmpty" hidden>尚未绑定同济账号。</p>
+      <button id="tongjiShowBind" class="button primary" type="button">绑定新的同济账号</button>
+      <form id="tongjiBindForm" class="stack" hidden>
+        <h3>绑定新的同济账号</h3>
+        <label class="field"><span>同济账号</span><input id="tongjiUsername" class="input" autocomplete="username" required></label>
+        <label class="field"><span>同济密码</span><input id="tongjiPassword" class="input" type="password" autocomplete="current-password" required></label>
+        <button class="button primary" type="submit">绑定账号</button>
+      </form>
+      <form id="tongjiReauthForm" class="stack" hidden>
+        <h3>重新认证</h3>
+        <p id="tongjiReauthAccount"></p>
+        <label class="field"><span>同济密码</span><input id="tongjiReauthPassword" class="input" type="password" autocomplete="current-password" required></label>
+        <button class="button primary" type="submit">重新认证</button>
+      </form>
+      <div id="tongjiAccountMessage" class="message" hidden></div>
+    </section>
+  </main>
+
+  <script src="{{ url_for('static', filename='js/main.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/tongji_accounts.js') }}"></script>
+</body>
+</html>

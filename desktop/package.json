@@ -1,0 +1,59 @@
+{
+  "name": "voice-note-app",
+  "version": "1.0.0",
+  "description": "智能语音笔记系统桌面版",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder --win"
+  },
+  "build": {
+    "appId": "com.voicenote.desktop",
+    "productName": "智能语音笔记系统",
+    "directories": {
+      "output": "../dist"
+    },
+    "files": [
+      "main.js",
+      "startup_guard.js",
+      "backend_probe.js",
+      "look_window.js",
+      "look-extension/media.js",
+      "look_download.js",
+      "preload.js",
+      "assets/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "../build/backend",
+        "to": "backend"
+      },
+      {
+        "from": "../runtime/ffmpeg",
+        "to": "ffmpeg"
+      },
+      {
+        "from": "../runtime/config.example.json",
+        "to": "config.example.json"
+      },
+      {
+        "from": "../runtime/config.bundle.json",
+        "to": "config.bundle.json"
+      }
+    ],
+    "win": {
+      "target": "nsis"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "智能语音笔记系统"
+    }
+  },
+  "devDependencies": {
+    "electron": "^31.7.7",
+    "electron-builder": "24.13.3"
+  }
+}

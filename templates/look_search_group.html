@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>课程课次 - LectureMate</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css', v='look-lecture-actions-v1') }}">
+</head>
+<body data-page="look" data-group-key="{{ group_key }}"
+      data-title="{{ search_filters.title }}" data-teacher="{{ search_filters.teacher }}"
+      data-term="{{ search_filters.term }}" data-snapshot="{{ search_filters.snapshot }}"
+      data-search-page="{{ search_filters.page }}"
+      data-replay-enabled="{{ 'true' if search_replay_enabled else 'false' }}">
+  {% include "components/navbar.html" %}
+
+  <main class="shell">
+    <section class="page-heading look-course-heading">
+      <div class="look-course-title-row">
+        <h1 id="lookGroupName">课程课次</h1>
+        <a class="button look-course-back" href="{{ back_url }}">← 返回课程搜索</a>
+      </div>
+      <p id="lookGroupMeta" class="muted"></p>
+    </section>
+
+    <section class="panel look-lecture-panel" aria-labelledby="lookGroupLecturesTitle">
+      <div class="look-lecture-toolbar">
+        <h2 id="lookGroupLecturesTitle">课次列表</h2>
+        <button id="lookGroupRefresh" class="button" type="button">刷新课次</button>
+      </div>
+      <div id="lookGroupState" class="message" role="status" hidden></div>
+      <div id="lookGroupClasses" class="look-lecture-list" aria-live="polite"></div>
+      <button id="lookGroupMore" class="button" type="button" hidden>加载更多教学班</button>
+    </section>
+  </main>
+
+  <script src="{{ url_for('static', filename='js/main.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/look_lecture_presentation.js', v='replay-status-v2') }}"></script>
+  <script src="{{ url_for('static', filename='js/look_search_group.js', v='search-group-v8') }}"></script>
+</body>
+</html>

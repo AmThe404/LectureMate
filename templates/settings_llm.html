@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>模型设置 - LectureMate</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css', v='llm-model-combobox') }}">
+</head>
+<body data-page="llm-settings">
+  {% include "components/navbar.html" %}
+  <main class="shell">
+    <section class="page-heading">
+      <h1>模型设置</h1>
+    </section>
+    <section class="panel">
+      <form id="llmSettingsForm" class="stack llm-settings-form">
+        <label class="field"><span>Provider</span><select id="llmProvider" class="input"><option value="deepseek">DeepSeek</option><option value="qwen">Qwen</option><option value="tongji">Tongji</option><option value="custom">Custom</option></select></label>
+        <label class="field"><span>API Base URL</span><input id="llmBaseUrl" class="input" required></label>
+        <label class="field"><span>API Key</span><input id="llmApiKey" class="input" type="password" autocomplete="off" placeholder="未配置"></label>
+        <div class="field">
+          <label id="llmModelLabel" for="llmModel"><span>Model</span></label>
+          <div class="llm-model-combobox">
+            <input id="llmModel" class="input" role="combobox" autocomplete="off" aria-autocomplete="list"
+                   aria-controls="llmModelOptions" aria-expanded="false" required>
+            <ul id="llmModelOptions" class="llm-model-options" role="listbox" aria-labelledby="llmModelLabel" hidden></ul>
+          </div>
+        </div>
+        <div class="llm-settings-actions">
+          <span id="llmModelStatus" class="muted" role="status"></span>
+          <button id="llmFetchModels" class="button" type="button" aria-controls="llmModelOptions">获取模型</button>
+        </div>
+        <p class="muted">隐私提示：测试或使用模型时，笔记正文、历史对话和相关工具结果会发送到当前配置的 LLM 服务。请只使用你信任的 HTTPS 地址。API Key 保存在系统凭据库，不会显示在页面或普通配置文件中。</p>
+        <div id="llmSettingsMessage" class="message" aria-live="polite" hidden></div>
+        <div class="llm-settings-actions">
+          <button id="llmTest" class="button" type="button">测试连接</button>
+          <button id="llmTestTools" class="button" type="button">测试函数调用</button>
+          <button class="button primary" type="submit">保存</button>
+          <button id="llmDeleteKey" class="button" type="button" hidden>清除 API Key</button>
+        </div>
+      </form>
+    </section>
+  </main>
+  <script src="{{ url_for('static', filename='js/main.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/settings_llm.js', v='tongji-preset') }}"></script>
+</body>
+</html>

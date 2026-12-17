@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>保存 Look 录像 · LectureMate</title>
+<style>
+  body { margin: 0; padding: 24px; color: #192737; background: #f2f6fa; font: 16px/1.55 system-ui, sans-serif; }
+  main { max-width: 640px; margin: 28px auto; padding: 24px; background: white; border: 1px solid #d5e0eb; border-radius: 10px; }
+  h1 { font-size: 24px; margin: 0 0 12px; }
+  p { overflow-wrap: anywhere; }
+  button { font: inherit; padding: 6px 12px; }
+  video { width: 100%; margin-top: 16px; }
+</style>
+<main>
+  <h1>保存 Look 录像</h1>
+  <p id="lecture"></p>
+  <p id="status" role="status">正在确认当前回放…</p>
+  <button id="save" type="button" disabled>选择位置并保存已获许可的 MP4</button>
+  <button id="cancel" type="button" hidden>取消保存</button>
+  <button id="open" type="button" hidden>打开本地文件</button>
+  <video id="player" controls preload="metadata" hidden></video>
+</main>
+<script src="media.js"></script>
+<script src="save.js"></script>
+</html>
