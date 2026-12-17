@@ -3,8 +3,9 @@ const test = require('node:test');
 const { performance } = require('node:perf_hooks');
 const { compute } = require('../static/js/rewrite_diff.js');
 
-function check(before, after) {
-  const changes = compute(before, after);
+function check(before, after, timeout = Infinity) {
+  // Content assertions should not depend on how quickly the test runner schedules work.
+  const changes = compute(before, after, { timeout });
   assert.ok(changes, 'ordinary input must produce a diff');
   assert.equal(changes.filter(c => !c.added).map(c => c.value).join(''), before);
   assert.equal(changes.filter(c => !c.removed).map(c => c.value).join(''), after);
@@ -37,19 +38,20 @@ test('whitespace, punctuation, repeated words, Markdown and emoji remain exact',
 
 test('oversized and high complexity inputs fall back without a quadratic table', () => {
   assert.equal(compute('长'.repeat(6001), '短'), null);
-  assert.equal(compute('甲'.repeat(5000), '乙'.repeat(5000), { maxEditLength: 8 }), null);
+  assert.equal(compute('甲'.repeat(5000), '乙'.repeat(5000), { timeout: Infinity, maxEditLength: 8 }), null);
   assert.equal(compute('甲乙', '甲丙', { timeout: 0 }), null);
-  assert.equal(compute('甲乙', '甲丙', { maxSegments: 1 }), null);
+  assert.equal(compute('甲乙', '甲丙', { timeout: Infinity, maxSegments: 1 }), null);
 });
 
 test('5000 character small edits stay local with bounded cost', () => {
   const original = '课堂内容。'.repeat(1000);
   const rewritten = original.slice(0, 2500) + '新的' + original.slice(2500);
+  const timeLimit = 250;
   const start = performance.now();
-  const changes = check(original, rewritten);
+  const changes = check(original, rewritten, timeLimit);
   const elapsed = performance.now() - start;
   assert.equal(changes.filter(c => c.added).map(c => c.value).join(''), '新的');
-  assert.ok(elapsed < 250, `bounded diff took ${elapsed}ms`);
+  assert.ok(elapsed < timeLimit, `bounded diff took ${elapsed}ms`);
 });
 
 test('browsers without a Chinese segmenter still preserve character differences', () => {
