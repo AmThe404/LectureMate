@@ -497,6 +497,7 @@
 - 前置：构建好的测试包、空闲端口、测试目录；步骤：启动→健康检查→页面→退出，另测试缺后端/端口占用。
 - 预期：打开同一 Flask 应用、退出终止本包子进程、故障可见，不触及用户原实例。
 - 类型：手动（安装包受控）；覆盖：`desktop/main.js`、`scripts/build_backend.ps1`、`desktop/package.json`。
+- 同济账号绑定使用安装包内的无头 Chromium，在没有 Playwright 用户缓存或自定义路径的环境中也应能进入认证流程。源码版缺少浏览器时，绑定和重新认证返回 `503 look_browser_unavailable` 并提示安装运行时。`tests/test_tongji_account_routes.py::test_browser_launch_failure_reports_service_unavailable` 覆盖错误响应与原账号状态保留。[安装包验收](02_TEST_WORKFLOW.md#64-安装包验收)
 - 2026-12-15，基于 `da55a23` 加当前修改，用仓库流程重建 `dist\智能语音笔记系统 Setup 1.0.0.exe` 并安装到独立目录。启动后 `GET /api/health` 返回 200，`resources\backend`、`resources\ffmpeg`、`resources\config.bundle.json` 齐全，Electron userData 的 `logs\backend.log` 与数据根的 `logs\lecture-processing.log` 均生成。注册测试用户并创建笔记后关闭主窗口，应用与 `backend.exe` 全部结束、端口释放；重新启动后同一笔记仍可读。受控验证使用 `--no-sandbox` 与 `--user-data-dir`，因此不能证明默认 userData 的桌面启动。
 - 2026-12-15 Phase 4.1（同一提交线）：`health` 增加 `pid`，桌面端要求健康响应的 `pid` 等于本次 `backend.exe` 进程号；启动前用连接探测检查端口。受控复验：占用 5123 后启动安装包，未启动后端、未打开窗口，应用退出，`backend.log` 记录“端口 5123 已被占用…”；释放端口后正常启动，`health.pid` 与实际 `backend.exe` 进程号一致。运行期后端意外退出会提示退出码并退出应用（提示文案未在交互桌面确认）。
 - 2026-12-15 修复：`desktop/main.js` 增加单实例锁、后端工作目录固定为可写 userData、后端 stdout/stderr 写入 `logs\backend.log`、Windows 用 `taskkill /T /F` 结束进程树（含 5 秒超时与失败回退）、启动早期退出直接报告退出码与日志路径；`run_backend.py` 配置处理诊断，安装包才会写 `logs\lecture-processing.log`。

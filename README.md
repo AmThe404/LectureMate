@@ -67,6 +67,12 @@ if (-not (Test-Path .env)) {
 
 打开 [http://127.0.0.1:5123](http://127.0.0.1:5123) 后注册本地账号。需要转写或处理音频时，将 FFmpeg 加入系统 PATH，或在 `.env` 中设置 `FFMPEG_BINARY`。需要使用学习助手时，在应用的「模型设置」中填写供应商、模型和 API Key，并测试连接。无界面场景可用 `.env` 中的 `LLM_PROVIDER`、`LLM_BASE_URL`、`LLM_MODEL` 和 `LLM_API_KEY`。[模型配置说明](docs/project-guide/01_FEATURES.md#配置自定义模型-api)
 
+源码版首次绑定同济账号前，在同一个虚拟环境里安装无头 Chromium。升级 Playwright 后，如果它要求新版浏览器，再运行一次。
+
+```powershell
+.\venv\Scripts\python.exe -m playwright install chromium --only-shell
+```
+
 `run_backend.py` 默认监听回环地址的 5123 端口，可通过 `APP_PORT` 修改。每份 JSON 数据目录只能由一个后端进程使用。开发和测试使用独立数据目录，具体设置见[测试隔离流程](docs/project-guide/02_TEST_WORKFLOW.md)。
 
 使用学习助手时，问题、有关对话、相关笔记和工具结果会发送到当前配置的模型服务。语音输入会把临时音频发送到 Bcut 转写服务。[模型连接与地址校验](docs/project-guide/05_TECHNICAL_DETAILS.md#62-模型连接与协议)
@@ -104,11 +110,11 @@ npm ci
 npm run build
 ```
 
-Electron 构建使用 [desktop/package.json](desktop/package.json) 中的版本和资源配置。将真实密钥放在应用的模型设置或本地环境变量中。
+后端构建使用 Python 环境中 Playwright 对应的无头 Chromium，优先复用构建用户已有的缓存。桌面安装包随附该运行时，用户安装后可直接开始同济认证。Electron 构建使用 [desktop/package.json](desktop/package.json) 中的版本和资源配置。将真实密钥放在应用的模型设置或本地环境变量中。
 
 构建产物：
 
-- `build/backend/`：PyInstaller 后端，安装时复制到 `resources\backend`。
+- `build/backend/`：PyInstaller 后端及同济认证浏览器，安装时复制到 `resources\backend`。
 - `dist/智能语音笔记系统 Setup <版本>.exe`：Windows NSIS 安装包，可选择安装目录。
 - `dist/win-unpacked/`：免安装目录，用于对照排查资源缺失。
 

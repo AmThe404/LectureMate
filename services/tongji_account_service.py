@@ -6,9 +6,9 @@ import time
 import uuid
 from pathlib import Path
 
-from services.look_service import LookAuthError, clear_look_service, get_look_service
+from services.look_service import LookAuthError, LookBrowserUnavailableError, clear_look_service, get_look_service
 from services.storage_service import read_json_list, write_json_list
-from utils.config import TONGJI_ACCOUNTS_FILE
+from utils.config import IS_PACKAGED, TONGJI_ACCOUNTS_FILE
 from utils.time import now_text
 
 
@@ -41,6 +41,14 @@ class AccountOwnedByAnotherUserError(TongjiAccountError):
 class InvalidCredentialsError(TongjiAccountError):
     code = "invalid_credentials"
     message = "同济账号或密码错误，或登录验证未完成"
+
+
+class BrowserUnavailableError(TongjiAccountError):
+    code = "look_browser_unavailable"
+    message = (
+        "同济认证浏览器无法启动，请重新安装 LectureMate 桌面版。" if IS_PACKAGED else
+        "同济认证浏览器无法启动，请在项目虚拟环境中运行 python -m playwright install chromium --only-shell。"
+    )
 
 
 class CredentialStoreUnavailableError(TongjiAccountError):
@@ -230,6 +238,8 @@ class TongjiAccountService:
             except LookAuthError as exc:
                 if not existing:
                     clear_look_service(owner_user_id, account_id)
+                if isinstance(exc, LookBrowserUnavailableError):
+                    raise BrowserUnavailableError() from exc
                 raise InvalidCredentialsError() from exc
 
             credential_key = existing["credential_key"] if existing else self._credential_key(owner_user_id, account_id)
@@ -288,6 +298,8 @@ class TongjiAccountService:
                             service.login(username=account["username"], password=password)
                             self._log_timing("reauthentication", login_started_at)
                             result = operation(service)
+                        except LookBrowserUnavailableError as exc:
+                            raise BrowserUnavailableError() from exc
                         except LookAuthError as exc:
                             reauth_error = exc
             # Regeneration holds the account lock while checking Look access. Never
@@ -318,6 +330,8 @@ class TongjiAccountService:
         service = self.look_service_factory(str(owner_user_id), account_id)
         try:
             service.login(username=account["username"], password=password)
+        except LookBrowserUnavailableError as exc:
+            raise BrowserUnavailableError() from exc
         except LookAuthError as exc:
             self._set_status(owner_user_id, account_id, "reauth_required")
             raise ReauthRequiredError() from exc

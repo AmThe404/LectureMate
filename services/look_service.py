@@ -40,6 +40,10 @@ class LookAuthError(LookError):
     pass
 
 
+class LookBrowserUnavailableError(LookAuthError):
+    pass
+
+
 class LookRequestError(LookError):
     pass
 
@@ -196,9 +200,13 @@ class LookService:
             raise LookAuthError("请输入同济账号和密码")
 
         try:
-            from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
+            from playwright.sync_api import (
+                Error as PlaywrightError,
+                TimeoutError as PlaywrightTimeoutError,
+                sync_playwright,
+            )
         except ImportError as exc:
-            raise LookAuthError("Look 登录依赖 Playwright，请先安装其 Chromium 运行时") from exc
+            raise LookBrowserUnavailableError() from exc
 
         sso_url = (
             f"{self.config.base_url}/casapi/index.php?r=auth/login&auType="
@@ -207,7 +215,10 @@ class LookService:
         try:
             playwright_started_at = time.perf_counter()
             with sync_playwright() as playwright:
-                browser = playwright.chromium.launch(headless=True)
+                try:
+                    browser = playwright.chromium.launch(headless=True)
+                except PlaywrightError as exc:
+                    raise LookBrowserUnavailableError() from exc
                 log_timing("playwright_start", playwright_started_at)
                 context = browser.new_context()
                 page = context.new_page()

@@ -48,6 +48,7 @@ from services.look_group_snapshot_service import (
 from services.tongji_account_service import (
     AccountNotFoundError,
     AlreadyBoundError,
+    BrowserUnavailableError,
     CredentialStoreUnavailableError,
     NoActiveAccountError,
     NoBoundAccountError,
@@ -383,7 +384,7 @@ def account_error_response(error):
         return api_response(False, error.message, {"code": error.code}, 404)
     if isinstance(error, AlreadyBoundError):
         return api_response(False, error.message, {"code": error.code}, 409)
-    if isinstance(error, CredentialStoreUnavailableError):
+    if isinstance(error, (BrowserUnavailableError, CredentialStoreUnavailableError)):
         return api_response(False, error.message, {"code": error.code}, 503)
     if isinstance(error, ReauthRequiredError):
         return api_response(False, error.message, {"code": error.code}, 401)

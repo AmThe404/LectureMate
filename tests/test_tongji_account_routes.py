@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from services.look_service import LookAuthError
+from services.look_service import LookAuthError, LookService
 from services.tongji_account_service import TongjiAccountService
 
 
@@ -64,6 +64,28 @@ class TongjiAccountRouteTests(unittest.TestCase):
         ):
             self.assertEqual(response.status_code, 404)
             self.assertEqual(response.get_json()["data"]["code"], "account_not_found")
+
+    @patch("routes.look_routes.get_tongji_account_service")
+    @patch("playwright.sync_api.sync_playwright")
+    def test_browser_launch_failure_reports_service_unavailable(self, playwright, get_service):
+        from playwright.sync_api import Error
+
+        get_service.return_value = self.manager
+        owner = self.client_for("owner")
+        credentials = {"username": "22500001", "password": "secret"}
+        bound = owner.post("/api/look/accounts", json=credentials).get_json()["data"]
+        self.manager.look_service_factory = lambda _owner, _account: LookService()
+        chromium = playwright.return_value.__enter__.return_value.chromium
+        chromium.launch.side_effect = Error("Executable doesn't exist at private path")
+
+        for response in (
+            owner.post("/api/look/accounts", json=credentials),
+            owner.post(f"/api/look/accounts/{bound['id']}/reauth", json={"password": "secret"}),
+        ):
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.get_json()["data"]["code"], "look_browser_unavailable")
+            self.assertNotIn("private path", response.get_data(as_text=True))
+        self.assertEqual(self.manager.get_owned_account("owner", bound["id"])["auth_status"], "valid")
 
 
 if __name__ == "__main__":
