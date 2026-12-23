@@ -35,13 +35,16 @@ def ensure_storage(create_data_file=True):
 
 
 def _read_json(path, expected_type, error_message, *, empty=None):
-    try:
-        content = path.read_text(encoding="utf-8").strip()
-        if not content and empty is not None:
-            return empty
-        value = json.loads(content)
-    except json.JSONDecodeError as exc:
-        raise ValueError(error_message) from exc
+    # Serialise reads with the atomic write's ``os.replace``: on Windows a
+    # reader holding the file open makes the replace fail with PermissionError.
+    with _json_lock:
+        try:
+            content = path.read_text(encoding="utf-8").strip()
+            if not content and empty is not None:
+                return empty
+            value = json.loads(content)
+        except json.JSONDecodeError as exc:
+            raise ValueError(error_message) from exc
 
     if not isinstance(value, expected_type):
         raise ValueError(error_message)

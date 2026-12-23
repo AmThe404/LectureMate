@@ -1,3 +1,4 @@
+import json
 import unittest
 import tempfile
 from pathlib import Path
@@ -261,6 +262,53 @@ class LookServiceTests(unittest.TestCase):
         with self.assertRaises(LookAuthError):
             self.service._get_json("/userapi/v1/infosimple")
 
+    def test_http_client_errors_are_permanent_but_transient_errors_remain_retryable(self):
+        from services.look_service import LookPermanentRequestError, LookRequestError, LookTimeoutError
+        self.service._jwt_token = "test-token"
+        for status in (400, 403, 404, 422):
+            with self.subTest(status=status):
+                self.service._session.get = Mock(return_value=FakeResponse({}, status_code=status))
+                with self.assertRaises(LookPermanentRequestError) as caught:
+                    self.service._get_json("/userapi/v1/infosimple")
+                self.assertEqual(caught.exception.status_code, status)
+        for status in (408,):
+            self.service._session.get = Mock(return_value=FakeResponse({}, status_code=status))
+            with self.assertRaises(LookTimeoutError):
+                self.service._get_json("/userapi/v1/infosimple")
+        for status in (425, 429, 500, 503):
+            with self.subTest(status=status):
+                self.service._session.get = Mock(return_value=FakeResponse({}, status_code=status))
+                with self.assertRaises(LookRequestError) as caught:
+                    self.service._get_json("/userapi/v1/infosimple")
+                self.assertNotIsInstance(caught.exception, LookPermanentRequestError)
+
+    def test_replay_permanent_http_errors_fail_once_without_backoff(self):
+        from services.lecture_pipeline import LecturePipeline
+        from services.look_service import LookPermanentRequestError
+        self.service._jwt_token = "test-token"
+        pipeline = LecturePipeline(object(), object())
+        for status in (400, 403, 404):
+            with self.subTest(status=status), patch("services.lecture_pipeline.time.sleep") as sleep:
+                self.service._session.get = Mock(return_value=FakeResponse({}, status_code=status))
+                with self.assertRaises(LookPermanentRequestError) as caught:
+                    pipeline._replay_resource(self.service, "course", "lecture")
+                self.assertEqual(caught.exception.status_code, status)
+                self.assertEqual(self.service._session.get.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_replay_transient_http_errors_keep_bounded_backoff(self):
+        from services.lecture_pipeline import LecturePipeline
+        from services.look_service import LookRequestError
+        self.service._jwt_token = "test-token"
+        pipeline = LecturePipeline(object(), object())
+        for status in (408, 425, 429, 503):
+            with self.subTest(status=status), patch("services.lecture_pipeline.time.sleep") as sleep:
+                self.service._session.get = Mock(return_value=FakeResponse({}, status_code=status))
+                with self.assertRaises(LookRequestError):
+                    pipeline._replay_resource(self.service, "course", "lecture")
+                self.assertEqual(self.service._session.get.call_count, 3)
+                self.assertEqual([call.args[0] for call in sleep.call_args_list], [1.0, 2.0])
+
     def test_rejects_missing_credentials_without_starting_browser_login(self):
         with patch.dict("os.environ", {"TONGJI_USERNAME": "legacy-user", "TONGJI_PASSWORD": "legacy-password"}):
             with self.assertRaisesRegex(LookAuthError, "请输入同济账号和密码"):
@@ -316,8 +364,16 @@ class LookRouteTests(unittest.TestCase):
         self.cache_service = LookCacheService(Path(self.cache_workspace.name), ttl_seconds=600)
         self.cache_service_patch = patch("routes.look_routes.get_look_cache_service", return_value=self.cache_service)
         self.cache_service_patch.start()
+        # Route tests must not see tasks left behind by other tests or runs.
+        from services.processing_task_service import ProcessingTaskService
+        self.task_workspace = tempfile.TemporaryDirectory()
+        self.task_service = ProcessingTaskService(Path(self.task_workspace.name) / "tasks.json")
+        self.task_service_patch = patch("services.processing_task_runtime._task_service", new=self.task_service)
+        self.task_service_patch.start()
 
     def tearDown(self):
+        self.task_service_patch.stop()
+        self.task_workspace.cleanup()
         self.cache_service_patch.stop()
         self.cache_workspace.cleanup()
         self.account_service_patch.stop()
@@ -535,6 +591,43 @@ class LookRouteTests(unittest.TestCase):
         self.assertIn("accounts", first.parts)
         self.assertNotIn("..", unsafe.parts)
         self.assertTrue(str(unsafe).startswith(workspace))
+
+    def test_llm_result_status_prefers_sidecar_and_falls_back_to_legacy_transcript(self):
+        from routes.look_routes import _llm_result_status
+        with tempfile.TemporaryDirectory() as workspace:
+            output = Path(workspace)
+            stage = output / ".staging" / "run"
+            stage.mkdir(parents=True)
+            (stage / "transcript.json").write_text('{"notes_status": "success"}', encoding="utf-8")
+            self.assertEqual(_llm_result_status(output, {"run_id": "run"})["notes_status"], "success")
+            (stage / "notes_status.json").write_text(
+                json.dumps({"notes_status": "failed", "notes_error": "sidecar failed"}), encoding="utf-8"
+            )
+            status = _llm_result_status(output, {"run_id": "run"})
+            self.assertEqual(status["notes_status"], "failed")
+            self.assertEqual(status["notes_error"], "sidecar failed")
+
+    def test_llm_result_status_treats_non_string_status_fields_as_incomplete(self):
+        from routes.look_routes import _llm_result_status
+        with tempfile.TemporaryDirectory() as workspace:
+            output = Path(workspace)
+            stage = output / "generations" / "run"
+            stage.mkdir(parents=True)
+            (stage / "notes_status.json").write_text(json.dumps({"notes_status": "success"}), encoding="utf-8")
+            analysis_path = stage / "lecture_analysis.json"
+            analysis = {"status": [], "overview_status": [], "notifications_status": [], "notifications": [],
+                        "class_analysis": {"groups": [{"category": "other", "points": ["矩阵"]}]}}
+            analysis_path.write_text(json.dumps(analysis), encoding="utf-8")
+            status = _llm_result_status(output, {"run_id": "run"})
+            self.assertEqual((status["analysis_status"], status["analysis_error"]), ("not_started", ""))
+            self.assertEqual((status["overview_status"], status["notifications_status"]),
+                             ("not_started", "not_started"))
+            missing = {"status": "success", "notifications": [],
+                       "class_analysis": {"groups": [{"category": "other", "points": ["矩阵"]}]}}
+            analysis_path.write_text(json.dumps(missing), encoding="utf-8")
+            status = _llm_result_status(output, {"run_id": "run"})
+            self.assertEqual(status["analysis_status"], "success")
+            self.assertEqual((status["overview_status"], status["notifications_status"]), ("success", "success"))
 
     def test_result_endpoint_reports_partial_transcript_without_processing(self):
         with tempfile.TemporaryDirectory() as workspace:

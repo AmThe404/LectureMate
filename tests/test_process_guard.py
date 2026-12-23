@@ -3,7 +3,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import services.process_guard as process_guard
 from services.process_guard import (SingleProcessConflict, acquire_single_process_lock,
                                     release_single_process_lock)
 
@@ -11,10 +13,13 @@ from services.process_guard import (SingleProcessConflict, acquire_single_proces
 class ProcessGuardTests(unittest.TestCase):
     def test_lock_is_reentrant_and_releases(self):
         with tempfile.TemporaryDirectory() as root:
-            acquire_single_process_lock(root)
-            acquire_single_process_lock(root)
-            release_single_process_lock(root)
-            release_single_process_lock(root)
+            with mock.patch.object(process_guard, "_unlock", wraps=process_guard._unlock) as unlock:
+                acquire_single_process_lock(root)
+                acquire_single_process_lock(root)
+                release_single_process_lock(root)
+                unlock.assert_not_called()
+                release_single_process_lock(root)
+                unlock.assert_called_once()
             acquire_single_process_lock(root)
             release_single_process_lock(root)
 

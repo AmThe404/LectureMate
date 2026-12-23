@@ -10,9 +10,12 @@
   const panel = center.querySelector("#taskCenterPanel");
   const headerActions = center.querySelector("[data-task-header-actions]");
   const list = center.querySelector("[data-task-list]");
-  const ACTIVE = new Set(["queued", "running"]);
+  // waiting_retry (deferred Bcut query) is still the same active task: keep
+  // polling it, show the countdown and next automatic attempt, never a manual
+  // retry button.
+  const ACTIVE = new Set(["queued", "running", "waiting_retry"]);
   const TERMINAL = new Set(["completed", "failed", "interrupted", "cancelled"]);
-  const labels = { queued: "等待处理", running: "处理中", completed: "已完成", failed: "处理失败", interrupted: "处理已中断", cancelled: "已取消" };
+  const labels = { queued: "等待处理", running: "处理中", waiting_retry: "等待转写服务恢复", completed: "已完成", failed: "处理失败", interrupted: "处理已中断", cancelled: "已取消" };
   const failureStages = { preparing: "准备阶段", downloading: "回放获取阶段", extracting_audio: "音频提取阶段", transcribing: "语音转写阶段", generating_slides: "课件生成阶段", generating_timeline: "时间线生成阶段", generating_notes: "笔记生成阶段", analyzing: "课堂分析阶段", saving: "笔记保存阶段" };
   const reviewStages = { extracting_review: "提取课次要点", synthesizing_review: "归纳整门课" };
   let inFlight = null;
@@ -49,6 +52,24 @@
     return [result, retry, remove].filter(Boolean).join(" ");
   }
 
+  function retryAttempt(waiting) {
+    const count = Number(waiting?.retry_count);
+    const limit = Number(waiting?.retry_limit);
+    if (!Number.isInteger(count) || !Number.isInteger(limit) || count < 1 || limit < count) return "";
+    return `第 ${count}/${limit} 次`;
+  }
+
+  function waitingRetryCountdown(task) {
+    // task_center.js is loaded on every page without look_lecture_presentation.js,
+    // so it keeps its own copy of the same wording.
+    const waiting = task.status === "waiting_retry" && task.waiting_retry && typeof task.waiting_retry === "object"
+      ? task.waiting_retry : null;
+    const nextAt = Number(waiting?.next_at);
+    if (!waiting || !Number.isFinite(nextAt)) return "";
+    const seconds = Math.max(0, Math.ceil(nextAt - Date.now() / 1000));
+    return [retryAttempt(waiting), `${seconds} 秒后自动重试`].filter(Boolean).join(" · ");
+  }
+
   function renderTaskItems(tasks) {
     return tasks.map((task) => {
       const source = task.source || {};
@@ -58,11 +79,14 @@
       const label = completedReview && progress.detail
         ? (/^已完成/.test(progress.detail) ? progress.detail : `已完成 · ${progress.detail}`)
         : labels[task.status] || task.status;
-      const stage = task.status === "completed" ? "" : reviewStages[task.stage]
+      const stage = task.status === "completed" ? "" : task.status === "waiting_retry" ? ""
+        : reviewStages[task.stage]
         || (task.status === "failed" ? failureStages[task.stage] || "" : progress.message || task.stage || "");
       const detail = completedReview ? "" : task.task_type === "course_review" ? [task.error?.message, progress.detail].filter(Boolean).join(" · ")
         : task.status === "completed" ? "" : task.status === "failed"
         ? task.error?.message || progress.detail || (progress.message !== label ? progress.message : "")
+        : task.status === "waiting_retry"
+        ? [progress.detail, progress.message && progress.message !== label ? progress.message : "", waitingRetryCountdown(task)].filter(Boolean).join(" · ")
         : progress.detail;
       return `<article class="task-center-item">
         <a href="${link}"><strong>${escapeHtml(taskTitle(task))}</strong></a>

@@ -17,13 +17,17 @@ class LectureOperationTests(unittest.TestCase):
     def artifacts(self, stage):
         return {key: {"path": name, "bytes": (stage / name).stat().st_size} for key, name in self.names.items() if (stage / name).is_file()}
 
-    def publish(self, root):
+    def publish(self, root, *, legacy_notes=False):
         attempt = create_attempt(root, self.identity)
         generation = root / "generations" / attempt["run_id"]
         (generation / "slides").mkdir(parents=True)
         for name in ("transcript.txt", "transcript.srt", "timeline.txt", "notes.md", "lecture_analysis.json"):
             (generation / name).write_text("old " + name, encoding="utf-8")
-        (generation / "transcript.json").write_text(json.dumps({**self.identity, "notes_status": "success"}), encoding="utf-8")
+        transcript = {**self.identity, "utterances": [{"start_time": 0, "end_time": 10000, "transcript": "old"}],
+                      **({"notes_status": "success"} if legacy_notes else {})}
+        (generation / "transcript.json").write_text(json.dumps(transcript), encoding="utf-8")
+        if not legacy_notes:
+            (generation / "notes_status.json").write_text(json.dumps({"notes_status": "success"}), encoding="utf-8")
         (generation / "slides/index.json").write_text(json.dumps({"items": [{"filename": "slide.jpg"}]}), encoding="utf-8")
         (generation / "slides/status.json").write_text('{"status": "completed", "count": 1}', encoding="utf-8")
         (generation / "slides/slide.jpg").write_bytes(b"image")
@@ -57,6 +61,35 @@ class LectureOperationTests(unittest.TestCase):
             self.assertEqual((published / "slides/slide.jpg").read_bytes(), b"image")
             self.assertIn("slides_index", manifest["active_result"]["artifacts"])
             self.assertEqual(before, {str(path.relative_to(original)): path.read_bytes() for path in original.rglob("*") if path.is_file()})
+
+    def test_regenerate_from_legacy_completed_transcript_generates_new_notes(self):
+        service = LectureProcessingService(KeyedLockRegistry())
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            original = self.publish(root, legacy_notes=True)
+            calls = []
+            pipeline = LecturePipeline(
+                object(), object(),
+                note_generator=lambda **values: calls.append(values) or "fresh notes",
+                class_overview_generator=lambda _notes: {"topics": [{"title": "fresh analysis", "overview": "本节主题概述。"}]},
+                lecture_analyzer=lambda *_args: {"local_events": []},
+            )
+
+            def run(stage, checkpoint, reporter):
+                self.assertFalse((stage / "notes_status.json").exists())
+                self.assertNotIn("notes_status", json.loads((stage / "transcript.json").read_text(encoding="utf-8")))
+                return pipeline.process(object(), "course", "lecture", stage, operation="regenerate", resume_transcript=checkpoint, stage_reporter=reporter)
+
+            manifest, started = service.process(
+                root, self.identity, operation="regenerate", pipeline=run,
+                sync_note=lambda _generation, note_id: {"id": note_id}, find_note=lambda *_args: None,
+                artifact_builder=self.artifacts,
+            )
+            self.assertTrue(started)
+            self.assertEqual(len(calls), 1)
+            self.assertNotEqual(manifest["active_result"]["run_id"], original.name)
+            published = root / "generations" / manifest["active_result"]["run_id"]
+            self.assertEqual((published / "notes.md").read_text(encoding="utf-8").strip(), "fresh notes")
 
     def test_failed_regeneration_retry_reuses_only_its_verified_staging(self):
         service = LectureProcessingService(KeyedLockRegistry())
@@ -94,9 +127,7 @@ class LectureOperationTests(unittest.TestCase):
             def interrupt(stage, checkpoint, reporter):
                 self.assertTrue(checkpoint)
                 (stage / "notes.md").write_text("new notes", encoding="utf-8")
-                transcript = json.loads((stage / "transcript.json").read_text(encoding="utf-8"))
-                transcript["notes_status"] = "success"
-                (stage / "transcript.json").write_text(json.dumps(transcript), encoding="utf-8")
+                (stage / "notes_status.json").write_text(json.dumps({"notes_status": "success"}), encoding="utf-8")
                 raise KeyboardInterrupt("simulated worker termination before analysis")
 
             callbacks = dict(sync_note=lambda _generation, note_id: {"id": note_id}, find_note=lambda *_args: None, artifact_builder=self.artifacts)
@@ -196,6 +227,110 @@ class LectureOperationTests(unittest.TestCase):
                 raise RuntimeError("fresh full process")
             with self.assertRaisesRegex(RuntimeError, "fresh full process"):
                 LectureProcessingService().process(root, self.identity, operation="reprocess", retry_run_id=old.name, pipeline=run, sync_note=lambda *_args: None, find_note=lambda *_args: None, artifact_builder=self.artifacts)
+
+    def test_reprocess_retry_reuses_same_run_recovery_but_active_reprocess_starts_fresh(self):
+        from services.lecture_recovery_service import read_recovery, write_recovery
+
+        service = LectureProcessingService(KeyedLockRegistry())
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            original = self.publish(root)
+
+            def fail(stage, checkpoint, reporter):
+                write_recovery(stage, {
+                    "schema_version": 1, "identity": self.identity, "run_id": stage.name,
+                    "audio": {"path": "temp/audio.mp3", "bytes": 1, "duration_seconds": 1.0},
+                    "remote_task": {"task_id": "task"}, "submission": "submitted",
+                })
+                raise RuntimeError("ASR failed")
+
+            arguments = dict(sync_note=lambda _generation, note_id: {"id": note_id},
+                             find_note=lambda *_args: None, artifact_builder=self.artifacts)
+            with self.assertRaisesRegex(RuntimeError, "ASR failed"):
+                service.process(root, self.identity, operation="reprocess", pipeline=fail, **arguments)
+            failed = read_manifest(root, self.identity)
+            attempt = failed["latest_attempt"]
+            self.assertEqual(failed["active_result"]["run_id"], original.name)
+            self.assertEqual(attempt["status"], "failed")
+            self.assertEqual(attempt["recovery"]["remote_task"]["task_id"], "task")
+
+            retry_seen = {}
+
+            def retry(stage, checkpoint, reporter):
+                retry_seen["stage"] = stage.name
+                retry_seen["recovery"] = read_recovery(stage, self.identity)
+                raise RuntimeError("still failed")
+
+            with self.assertRaisesRegex(RuntimeError, "still failed"):
+                service.process(root, self.identity, operation="reprocess", retry_run_id=attempt["run_id"],
+                                pipeline=retry, **arguments)
+            self.assertEqual(retry_seen["stage"], attempt["run_id"])
+            self.assertEqual(retry_seen["recovery"]["remote_task"]["task_id"], "task")
+            self.assertEqual(read_manifest(root, self.identity)["active_result"]["run_id"], original.name)
+
+            fresh_seen = {}
+
+            def fresh(stage, checkpoint, reporter):
+                fresh_seen["stage"] = stage.name
+                fresh_seen["files"] = list(stage.iterdir())
+                raise RuntimeError("fresh failed")
+
+            with self.assertRaisesRegex(RuntimeError, "fresh failed"):
+                service.process(root, self.identity, operation="reprocess", pipeline=fresh, **arguments)
+            self.assertNotEqual(fresh_seen["stage"], attempt["run_id"])
+            self.assertEqual(fresh_seen["files"], [])
+            self.assertEqual(read_manifest(root, self.identity)["active_result"]["run_id"], original.name)
+
+    def test_stale_artifact_cleanup_failure_keeps_published_result(self):
+        service = LectureProcessingService(KeyedLockRegistry())
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            original = self.publish(root)
+            before = read_manifest(root, self.identity)
+            asr_calls = []
+
+            class Transcriber:
+                def transcribe_replay(self, *_args, **_kwargs):
+                    asr_calls.append(True)
+                    raise AssertionError("ASR must not run when stale artifacts cannot be removed")
+
+            pipeline = LecturePipeline(
+                Transcriber(), object(),
+                note_generator=lambda **_kwargs: "new notes",
+                class_overview_generator=lambda _notes: {"topics": [{"title": "new", "overview": "new analysis"}]},
+                lecture_analyzer=lambda *_args: {"local_events": []},
+            )
+
+            def run(stage, checkpoint, reporter):
+                (stage / "timeline.txt").write_text("stale timeline", encoding="utf-8")
+                (stage / "notes.md").write_text("stale notes", encoding="utf-8")
+                return pipeline.process(
+                    object(), "course", "lecture", stage, metadata=self.identity,
+                    resume_transcript=checkpoint, stage_reporter=reporter,
+                    replay_provider=lambda: self.fail("replay must not be fetched"),
+                )
+
+            original_unlink = Path.unlink
+
+            def deny_notes(path, *args, **kwargs):
+                if path.name == "notes.md":
+                    raise PermissionError("locked by another process")
+                return original_unlink(path, *args, **kwargs)
+
+            with patch.object(Path, "unlink", deny_notes):
+                with self.assertRaises(PermissionError):
+                    service.process(
+                        root, self.identity, operation="reprocess", pipeline=run,
+                        sync_note=lambda _generation, note_id: {"id": note_id}, find_note=lambda *_args: None,
+                        artifact_builder=self.artifacts,
+                    )
+            current = read_manifest(root, self.identity)
+            self.assertEqual(asr_calls, [])
+            self.assertEqual(current["active_result"], before["active_result"])
+            self.assertEqual(current["latest_attempt"]["status"], "failed")
+            self.assertEqual([path.name for path in (root / "generations").iterdir()], [original.name])
+            staged = root / ".staging" / current["latest_attempt"]["run_id"] / "notes.md"
+            self.assertEqual(staged.read_text(encoding="utf-8"), "stale notes")
 
     def test_publication_failure_does_not_sync_note(self):
         with tempfile.TemporaryDirectory() as workspace:
@@ -400,9 +535,14 @@ class LectureProcessingLockTests(unittest.TestCase):
             attempt = create_attempt(root, identity)
             generation = root / "generations" / attempt["run_id"]
             generation.mkdir(parents=True)
-            for name in ("transcript.txt", "transcript.srt", "timeline.txt", "notes.md", "lecture_analysis.json"):
+            for name in ("transcript.txt", "transcript.srt", "timeline.txt", "notes.md"):
                 (generation / name).write_text("value", encoding="utf-8")
             (generation / "transcript.json").write_text(json.dumps(identity), encoding="utf-8")
+            (generation / "notes_status.json").write_text(json.dumps({"notes_status": "success"}), encoding="utf-8")
+            (generation / "lecture_analysis.json").write_text(json.dumps({
+                "status": "success", "notifications": [],
+                "class_analysis": {"groups": [{"category": "other", "points": ["value"]}]},
+            }), encoding="utf-8")
             names = {"transcript_txt": "transcript.txt", "transcript_srt": "transcript.srt", "transcript_json": "transcript.json", "timeline": "timeline.txt", "notes": "notes.md", "analysis": "lecture_analysis.json"}
             artifacts = {key: {"path": name, "bytes": (generation / name).stat().st_size} for key, name in names.items()}
             update_attempt(root, identity, attempt, status="partial", stage="note_sync", artifacts=artifacts)
@@ -417,6 +557,272 @@ class LectureProcessingLockTests(unittest.TestCase):
         self.assertTrue(started)
         self.assertTrue(manifest["active_result"]["note_id"])
         self.assertEqual(pipeline_calls, [])
+
+    @staticmethod
+    def _note_sync_artifacts(stage):
+        names = {"transcript_txt": "transcript.txt", "transcript_srt": "transcript.srt", "transcript_json": "transcript.json",
+                 "timeline": "timeline.txt", "notes": "notes.md", "analysis": "lecture_analysis.json",
+                 "slides_index": "slides/index.json"}
+        return {key: {"path": name, "bytes": (stage / name).stat().st_size}
+                for key, name in names.items() if (stage / name).is_file()}
+
+    @classmethod
+    def _promoted_note_sync_attempt(cls, root, identity, transcript_text="课堂内容\n"):
+        import hashlib
+        from services.lecture_recovery_service import write_recovery
+
+        attempt = create_attempt(root, identity, operation="reprocess")
+        generation = root / "generations" / attempt["run_id"]
+        generation.mkdir(parents=True)
+        for name, text in (("transcript.txt", transcript_text),
+                           ("transcript.srt", "1\n00:00:00,000 --> 00:00:10,000\n课堂内容\n"),
+                           ("timeline.txt", "00:00:00-00:00:10：课堂内容"),
+                           ("notes.md", "# 新笔记\n课堂内容")):
+            (generation / name).write_text(text, encoding="utf-8")
+        (generation / "transcript.json").write_text(json.dumps({
+            **identity, "utterances": [{"start_time": 0, "end_time": 10000, "transcript": "课堂内容"}],
+        }), encoding="utf-8")
+        (generation / "notes_status.json").write_text(json.dumps({"notes_status": "success"}), encoding="utf-8")
+        (generation / "lecture_analysis.json").write_text(json.dumps({
+            "status": "success", "notifications": [],
+            "class_analysis": {"groups": [{"category": "other", "points": ["课堂内容"]}]},
+        }), encoding="utf-8")
+        artifacts = cls._note_sync_artifacts(generation)
+        transcript = {
+            key: {"path": name, "bytes": (generation / name).stat().st_size,
+                  "sha256": hashlib.sha256((generation / name).read_bytes()).hexdigest()}
+            for key, name in (("transcript_txt", "transcript.txt"), ("transcript_srt", "transcript.srt"),
+                              ("transcript_json", "transcript.json"))
+        }
+        recovery = {
+            "schema_version": 1, "identity": identity, "run_id": attempt["run_id"], "transcript": transcript,
+        }
+        write_recovery(generation, recovery)
+        update_attempt(root, identity, attempt, status="partial", stage="note_sync", artifacts=artifacts,
+                       recovery=recovery)
+        return attempt, generation, artifacts
+
+    def test_note_sync_partial_rejects_damaged_promoted_generation_without_rerunning_pipeline(self):
+        from services.processing_diagnostics import ProcessingFailure
+
+        service = LectureProcessingService(KeyedLockRegistry())
+        identity = {"owner_user_id": "owner", "account_id": "account", "course_id": "course", "lecture_id": "lecture"}
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            original = create_attempt(root, identity)
+            complete_attempt(root, original, {}, "old-note")
+            before = read_manifest(root, identity)
+            for case in ("equal_size", "truncated", "invalid_recovery", "missing_recovery",
+                         "analysis_json", "analysis_utf8", "analysis_non_object",
+                         "analysis_contract", "analysis_status_type", "blank_notes", "notes_utf8"):
+                with self.subTest(case=case):
+                    attempt, generation, _artifacts = self._promoted_note_sync_attempt(root, identity)
+
+                    def replace_same_size(name, data):
+                        path = generation / name
+                        self.assertEqual(len(data), len(path.read_bytes()))
+                        path.write_bytes(data)
+
+                    if case == "equal_size":
+                        (generation / "transcript.txt").write_text("XXXXXXXXXXXX\n", encoding="utf-8")
+                    elif case == "truncated":
+                        (generation / "transcript.txt").write_text("课堂", encoding="utf-8")
+                    elif case == "invalid_recovery":
+                        (generation / "recovery.json").write_text("{", encoding="utf-8")
+                    elif case == "missing_recovery":
+                        # The manifest keeps the run's verified digest after a
+                        # note_sync failure, so a lost private record still fails.
+                        (generation / "recovery.json").unlink()
+                        (generation / "transcript.txt").write_text("XXXXXXXXXXXX\n", encoding="utf-8")
+                    elif case == "analysis_json":
+                        data = (generation / "lecture_analysis.json").read_bytes()
+                        replace_same_size("lecture_analysis.json", b"X" + data[1:])
+                    elif case == "analysis_utf8":
+                        data = (generation / "lecture_analysis.json").read_bytes()
+                        replace_same_size("lecture_analysis.json", b"\xff" + data[1:])
+                    elif case == "analysis_non_object":
+                        size = (generation / "lecture_analysis.json").stat().st_size
+                        replace_same_size("lecture_analysis.json", b"[]" + b" " * (size - 2))
+                    elif case == "analysis_contract":
+                        size = (generation / "lecture_analysis.json").stat().st_size
+                        payload = b'{"status": "success"}'
+                        replace_same_size("lecture_analysis.json", payload + b" " * (size - len(payload)))
+                    elif case == "analysis_status_type":
+                        path = generation / "lecture_analysis.json"
+                        payload = json.loads(path.read_text(encoding="utf-8"))
+                        payload["status"] = []
+                        data = json.dumps(payload).encode("utf-8")
+                        size = path.stat().st_size
+                        self.assertLessEqual(len(data), size)
+                        replace_same_size("lecture_analysis.json", data + b" " * (size - len(data)))
+                    elif case == "blank_notes":
+                        size = (generation / "notes.md").stat().st_size
+                        replace_same_size("notes.md", b" " * size)
+                    else:
+                        size = (generation / "notes.md").stat().st_size
+                        replace_same_size("notes.md", b"\xff" * size)
+                    pipeline_calls, synced = [], []
+
+                    with self.assertRaises(ProcessingFailure) as caught:
+                        service.process(
+                            root, identity, operation="reprocess", retry_run_id=attempt["run_id"],
+                            pipeline=lambda *_args: pipeline_calls.append(True),
+                            sync_note=lambda _generation, note_id: synced.append(note_id) or {"id": note_id},
+                            find_note=lambda *_args: None, artifact_builder=self._note_sync_artifacts,
+                        )
+
+                    self.assertEqual(caught.exception.task_error["code"], "GENERATION_ARTIFACTS_DAMAGED")
+                    self.assertEqual(caught.exception.task_error["stage"], "note_sync")
+                    self.assertEqual((pipeline_calls, synced), ([], []))
+                    current = read_manifest(root, identity)
+                    self.assertEqual(current["active_result"], before["active_result"])
+                    self.assertEqual(current["active_result"]["run_id"], original["run_id"])
+                    self.assertEqual((current["latest_attempt"]["status"], current["latest_attempt"]["stage"]),
+                                     ("partial", "note_sync"))
+                    self.assertEqual(current["latest_attempt"]["error"]["code"], "GENERATION_ARTIFACTS_DAMAGED")
+                    self.assertTrue(generation.is_dir())
+                    self.assertFalse((root / ".staging" / attempt["run_id"]).exists())
+
+    def test_note_sync_partial_rejects_occupied_generation_path_without_rerunning_pipeline(self):
+        from services.processing_diagnostics import ProcessingFailure
+
+        service = LectureProcessingService(KeyedLockRegistry())
+        identity = {"owner_user_id": "owner", "account_id": "account", "course_id": "course", "lecture_id": "lecture"}
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            original = create_attempt(root, identity)
+            complete_attempt(root, original, {}, "old-note")
+            before = read_manifest(root, identity)
+            attempt = create_attempt(root, identity, operation="reprocess")
+            generation = root / "generations" / attempt["run_id"]
+            generation.parent.mkdir(parents=True, exist_ok=True)
+            generation.write_text("occupied", encoding="utf-8")
+            update_attempt(root, identity, attempt, status="partial", stage="note_sync", artifacts={})
+            pipeline_calls, synced = [], []
+
+            with self.assertRaises(ProcessingFailure) as caught:
+                service.process(
+                    root, identity, operation="reprocess", retry_run_id=attempt["run_id"],
+                    pipeline=lambda *_args: pipeline_calls.append(True),
+                    sync_note=lambda _generation, note_id: synced.append(note_id) or {"id": note_id},
+                    find_note=lambda *_args: None, artifact_builder=self._note_sync_artifacts,
+                )
+
+            self.assertEqual(caught.exception.task_error["code"], "GENERATION_ARTIFACTS_DAMAGED")
+            self.assertEqual((pipeline_calls, synced), ([], []))
+            current = read_manifest(root, identity)
+            self.assertEqual(current["active_result"], before["active_result"])
+            self.assertEqual(current["latest_attempt"]["error"]["code"], "GENERATION_ARTIFACTS_DAMAGED")
+            self.assertEqual(generation.read_text(encoding="utf-8"), "occupied")
+            self.assertFalse((root / ".staging" / attempt["run_id"]).exists())
+
+    def test_note_sync_failure_keeps_transcript_digest_after_promoted_damage(self):
+        import hashlib
+        from services.lecture_recovery_service import write_recovery
+        from services.processing_diagnostics import ProcessingFailure
+
+        service = LectureProcessingService(KeyedLockRegistry())
+        identity = {"owner_user_id": "owner", "account_id": "account", "course_id": "course", "lecture_id": "lecture"}
+        for mode in ("transcript_bytes", "transcript_metadata", "private_recovery"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as workspace:
+                root = Path(workspace)
+                original = create_attempt(root, identity)
+                complete_attempt(root, original, {}, "old-note")
+                before = read_manifest(root, identity)
+                recorded, corrupted = [], []
+
+                def pipeline(stage, _checkpoint, report_stage):
+                    for name, text in (("transcript.txt", "课堂内容\n"),
+                                       ("transcript.srt", "1\n00:00:00,000 --> 00:00:10,000\n课堂内容\n"),
+                                       ("timeline.txt", "00:00:00-00:00:10：课堂内容"),
+                                       ("notes.md", "# 新笔记\n课堂内容")):
+                        (stage / name).write_text(text, encoding="utf-8")
+                    (stage / "transcript.json").write_text(json.dumps({
+                        **identity, "utterances": [{"start_time": 0, "end_time": 10000, "transcript": "课堂内容"}],
+                    }), encoding="utf-8")
+                    (stage / "notes_status.json").write_text(json.dumps({"notes_status": "success"}), encoding="utf-8")
+                    (stage / "lecture_analysis.json").write_text(json.dumps({
+                        "status": "success", "notifications": [],
+                        "class_analysis": {"groups": [{"category": "other", "points": ["课堂内容"]}]},
+                    }), encoding="utf-8")
+                    artifacts = self._note_sync_artifacts(stage)
+                    recorded.append(artifacts)
+                    recovery = {
+                        "schema_version": 1, "identity": identity, "run_id": report_stage.run_id,
+                        "transcript": {
+                            key: {"path": artifacts[key]["path"], "bytes": artifacts[key]["bytes"],
+                                  "sha256": hashlib.sha256((stage / artifacts[key]["path"]).read_bytes()).hexdigest()}
+                            for key in ("transcript_txt", "transcript_srt", "transcript_json")
+                        },
+                    }
+                    write_recovery(stage, recovery)
+                    report_stage.record_recovery(recovery)
+
+                def failing_sync(generation, _note_id):
+                    # The promoted generation is already damaged when the note
+                    # sync failure is recorded.
+                    if mode == "transcript_metadata":
+                        corrupted.append(b"{")
+                        (generation / "transcript.json").write_bytes(corrupted[0])
+                    else:
+                        data = (generation / "transcript.txt").read_bytes()
+                        corrupted.append(b"X" * (len(data) - 1) + b"\n")
+                        (generation / "transcript.txt").write_bytes(corrupted[0])
+                        if mode == "private_recovery":
+                            (generation / "recovery.json").write_bytes(b"{")
+                    raise RuntimeError("note store unavailable")
+
+                with self.assertRaises(RuntimeError) as caught:
+                    service.process(root, identity, operation="reprocess", pipeline=pipeline,
+                                    sync_note=failing_sync, find_note=lambda *_args: None,
+                                    artifact_builder=self._note_sync_artifacts)
+
+                self.assertEqual(caught.exception.task_error["code"], "NOTE_SAVE_FAILED")
+                attempt = read_manifest(root, identity)["latest_attempt"]
+                generation = root / "generations" / attempt["run_id"]
+                self.assertEqual((attempt["status"], attempt["stage"]), ("partial", "note_sync"))
+                self.assertEqual(attempt["artifacts"], recorded[0])
+                self.assertIn("transcript", attempt["recovery"])
+                (generation / "recovery.json").unlink()
+
+                calls = []
+                with self.assertRaises(ProcessingFailure) as retried:
+                    service.process(root, identity, operation="reprocess", retry_run_id=attempt["run_id"],
+                                    pipeline=lambda *_args: calls.append("pipeline"),
+                                    sync_note=lambda *_args: calls.append("sync"),
+                                    find_note=lambda *_args: None, artifact_builder=self._note_sync_artifacts)
+
+                self.assertEqual(retried.exception.task_error["code"], "GENERATION_ARTIFACTS_DAMAGED")
+                self.assertEqual(calls, [])
+                current = read_manifest(root, identity)
+                self.assertEqual(current["active_result"], before["active_result"])
+                damaged = generation / ("transcript.json" if mode == "transcript_metadata" else "transcript.txt")
+                self.assertEqual(damaged.read_bytes(), corrupted[0])
+                self.assertFalse((generation / "recovery.json").exists())
+                self.assertFalse((root / ".staging" / attempt["run_id"]).exists())
+
+    def test_note_sync_partial_publishes_promoted_generation_verified_by_transcript_summary(self):
+        service = LectureProcessingService(KeyedLockRegistry())
+        identity = {"owner_user_id": "owner", "account_id": "account", "course_id": "course", "lecture_id": "lecture"}
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            original = create_attempt(root, identity)
+            complete_attempt(root, original, {}, "old-note")
+            attempt, _generation, _artifacts = self._promoted_note_sync_attempt(root, identity)
+            pipeline_calls, synced = [], []
+
+            manifest, started = service.process(
+                root, identity, operation="reprocess", retry_run_id=attempt["run_id"],
+                pipeline=lambda *_args: pipeline_calls.append(True),
+                sync_note=lambda _generation, note_id: synced.append(note_id) or {"id": note_id},
+                find_note=lambda *_args: None, artifact_builder=self._note_sync_artifacts,
+            )
+
+        self.assertTrue(started)
+        self.assertEqual(pipeline_calls, [])
+        self.assertEqual(len(synced), 1)
+        self.assertEqual(manifest["active_result"]["run_id"], attempt["run_id"])
+        self.assertNotEqual(manifest["active_result"]["run_id"], original["run_id"])
 
     def test_completed_missing_note_only_syncs_active_generation(self):
         identity = {"owner_user_id": "owner", "account_id": "account", "course_id": "course", "lecture_id": "lecture"}
@@ -478,7 +884,9 @@ class LectureProcessingLockTests(unittest.TestCase):
             stage = Path(workspace)
             stage.joinpath("transcript.txt").write_text("text", encoding="utf-8")
             stage.joinpath("transcript.srt").write_text("srt", encoding="utf-8")
-            stage.joinpath("transcript.json").write_text(json.dumps(identity), encoding="utf-8")
+            stage.joinpath("transcript.json").write_text(json.dumps({
+                **identity, "utterances": [{"start_time": 0, "end_time": 1000, "transcript": "内容"}],
+            }), encoding="utf-8")
             artifacts = {
                 key: {"path": filename, "bytes": (stage / filename).stat().st_size}
                 for key, filename in {"transcript_txt": "transcript.txt", "transcript_srt": "transcript.srt", "transcript_json": "transcript.json"}.items()
@@ -506,7 +914,9 @@ class LectureProcessingLockTests(unittest.TestCase):
                 self.assertFalse(checkpoint)
                 stage.joinpath("transcript.txt").write_text("text", encoding="utf-8")
                 stage.joinpath("transcript.srt").write_text("srt", encoding="utf-8")
-                stage.joinpath("transcript.json").write_text(json.dumps(identity), encoding="utf-8")
+                stage.joinpath("transcript.json").write_text(json.dumps({
+                    **identity, "utterances": [{"start_time": 0, "end_time": 1000, "transcript": "内容"}],
+                }), encoding="utf-8")
                 return PipelineResult()
 
             with self.assertRaises(RuntimeError) as failure:
@@ -564,7 +974,9 @@ class LectureProcessingLockTests(unittest.TestCase):
             stage.mkdir(parents=True)
             for name in ("transcript.txt", "transcript.srt"):
                 (stage / name).write_text("text", encoding="utf-8")
-            (stage / "transcript.json").write_text(json.dumps(identity), encoding="utf-8")
+            (stage / "transcript.json").write_text(json.dumps({
+                **identity, "utterances": [{"start_time": 0, "end_time": 1000, "transcript": "内容"}],
+            }), encoding="utf-8")
             checkpoint = {
                 key: {"path": filename, "bytes": (stage / filename).stat().st_size}
                 for key, filename in {

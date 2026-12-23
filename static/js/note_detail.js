@@ -1,5 +1,6 @@
 (function () {
   const state = document.querySelector("#noteDetailState");
+  const reviewUrl = document.body.dataset.reviewUrl;
 
   async function request(path, options = {}) {
     const response = await fetch(path, options);
@@ -20,11 +21,11 @@
     window.LectureMateMarkdownMath.render(target, source, {
       macros: { "\\iddots": "\\mathinner{\\text{⋰}}" },
       trackParagraphs: true,
+      literalSingleTilde: !reviewUrl,
       forbidLinks,
     });
   }
 
-  const reviewUrl = document.body.dataset.reviewUrl;
   if (reviewUrl) {
     const reviewExportButton = document.querySelector("#reviewExportButton");
     setState("正在读取课程提纲…");

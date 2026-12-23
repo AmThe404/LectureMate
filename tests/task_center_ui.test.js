@@ -206,6 +206,23 @@ test("queued and running tasks poll every two seconds without duplicate timers",
   }
 });
 
+test("a waiting_retry task keeps polling, shows its countdown and next attempt, and offers no manual retry", async () => {
+  const waiting = { status: "waiting_retry", source: { course_id: "course", lecture_id: "lecture" },
+    progress: { message: "等待转写服务恢复", detail: "进度已保存，无需重新上传音频" },
+    waiting_retry: { next_at: Date.now() / 1000 + 20, retry_count: 1, retry_limit: 3, delay_seconds: 10 } };
+  const page = createPage([waiting]);
+  await page.settle();
+  assert.equal(page.intervals.size, 1);
+  assert.match(page.list.innerHTML, /<span>等待转写服务恢复<\/span>/);
+  assert.match(page.list.innerHTML, /进度已保存，无需重新上传音频 · 第 1\/3 次 · 20 秒后自动重试/);
+  assert.doesNotMatch(page.list.innerHTML, /data-task-retry/);
+  assert.doesNotMatch(page.list.innerHTML, /data-task-remove/);
+  await page.tick();
+  assert.equal(page.requests, 2);
+  assert.equal(page.intervals.size, 1);
+  assert.doesNotMatch(page.headerActions.innerHTML, /清除已结束任务/);
+});
+
 test("the next terminal snapshot immediately stops polling", async () => {
   for (const status of ["completed", "failed", "cancelled", "interrupted"]) {
     const page = createPage([{ status: "running" }]);

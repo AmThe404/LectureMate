@@ -136,8 +136,22 @@ FFMPEG_TIMEOUT = int(os.getenv("FFMPEG_TIMEOUT", "120"))
 # and convert over the network. Keep this independent from local FFmpeg jobs.
 AUDIO_FFMPEG_TIMEOUT = int(os.getenv("AUDIO_FFMPEG_TIMEOUT", "7200"))
 BCUT_ASR_RETRIES = int(os.getenv("BCUT_ASR_RETRIES", "2"))
-BCUT_ASR_POLL_INTERVAL_SECONDS = float(os.getenv("BCUT_ASR_POLL_INTERVAL_SECONDS", "2"))
+BCUT_ASR_POLL_INTERVAL_SECONDS = float(os.getenv("BCUT_ASR_POLL_INTERVAL_SECONDS", "20"))
 BCUT_ASR_POLL_LIMIT = int(os.getenv("BCUT_ASR_POLL_LIMIT", "900"))
+BCUT_ASR_REQUEST_TIMEOUT_SECONDS = float(os.getenv("BCUT_ASR_REQUEST_TIMEOUT_SECONDS", "30"))
+BCUT_ASR_REQUEST_ATTEMPTS = int(os.getenv("BCUT_ASR_REQUEST_ATTEMPTS", "3"))
+BCUT_ASR_RETRY_BACKOFF_SECONDS = float(os.getenv("BCUT_ASR_RETRY_BACKOFF_SECONDS", "1"))
+BCUT_ASR_MAX_WAIT_SECONDS = float(os.getenv("BCUT_ASR_MAX_WAIT_SECONDS", "1800"))
+# Normal result polling for a remote task still processing: 5s for the first
+# 30s, 10s until 2 minutes, then 20s (never exceeding the base interval above).
+BCUT_ASR_PROGRESSIVE_POLL_STEPS_SECONDS = ((30.0, 5.0), (120.0, 10.0), (float("inf"), 20.0))
+# HTTP 412 (ASR_ACCESS_RESTRICTED) on the result query of an existing remote
+# task: deferred recovery delays for the 1st, 2nd and 3rd automatic retry.
+BCUT_ASR_ACCESS_RESTRICTED_RETRY_DELAYS_SECONDS = (10.0, 20.0, 30.0)
+AUDIO_EXTRACT_RETRIES = int(os.getenv("AUDIO_EXTRACT_RETRIES", "2"))
+AUDIO_EXTRACT_BACKOFF_SECONDS = float(os.getenv("AUDIO_EXTRACT_BACKOFF_SECONDS", "1"))
+LECTURE_SLIDES_WAIT_SECONDS = float(os.getenv("LECTURE_SLIDES_WAIT_SECONDS", "60"))
+LECTURE_MODEL_CONCURRENCY = int(os.getenv("LECTURE_MODEL_CONCURRENCY", "2"))
 ALLOWED_EXTENSIONS = {"mp3", "wav", "m4a", "webm", "ogg", "mp4", "aac", "flac"}
 MAX_AUDIO_SIZE = 20 * 1024 * 1024
 MAX_AUDIO_DURATION_SECONDS = int(os.getenv("MAX_AUDIO_DURATION_SECONDS", "300"))

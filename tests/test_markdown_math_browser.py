@@ -25,6 +25,7 @@ MATH = [r"$x_i$", r"$x_i^2$", r"\(x_i^2\)", r"\[x_i^2\]",
         r"$$\begin{matrix}1&2\\3&4\end{matrix}$$",
         r"$$\int_0^1\frac{x_i^2}{\sqrt{1+x}}\,dx$$",
         r"$$\begin{pmatrix}\frac{1}{x}&2\\3&\frac{4}{y}\end{pmatrix}$$"]
+NUMERIC_RANGES = "概率与损失可用 0~1 之间的数值表示，也可用 0~100 表示。"
 SELECTION_SOURCE = (
     "# 标题\n\n**矩阵的秩**\n\n😀重点和重点\n\n**定义**及后文\n\n"
     "公式 $x_i$ 见例。\n\n- 列表内容\n\n正文结束"
@@ -113,7 +114,7 @@ class MarkdownMathBrowserTests(unittest.TestCase):
             data = {"messages": self.history, "processing": False, "actions": [], "action_csrf": "test"}
         elif path == "/api/notes/math-note":
             data = {"id": "math-note", "source_type": "look", "title": "Math", "source": {}, "analysis": {},
-                    "notes_markdown": SOURCE + "\n\n" + r"$$\iddots$$"}
+                    "notes_markdown": SOURCE + "\n\n" + r"$$\iddots$$" + f"\n\n{NUMERIC_RANGES}\n\n~~删除线~~"}
         elif path == "/api/notes/selection-note":
             data = {"id": "selection-note", "source_type": "look", "content": SELECTION_SOURCE}
         elif path == "/api/notes/plain-note":
@@ -182,6 +183,10 @@ class MarkdownMathBrowserTests(unittest.TestCase):
     def test_look_and_plain_notes(self):
         self.page.goto("http://lecturemate.test/notes/math-note")
         self.assert_rendered("#lookMarkdown", 12)
+        expect(self.page.locator("#lookMarkdown p").filter(has_text="概率与损失")).to_have_text(NUMERIC_RANGES)
+        deletions = self.page.locator("#lookMarkdown del")
+        expect(deletions).to_have_count(1)
+        expect(deletions).to_have_text("删除线")
         self.page.reload()
         self.assert_rendered("#lookMarkdown", 12)
         self.page.goto("http://lecturemate.test/notes/plain-note")

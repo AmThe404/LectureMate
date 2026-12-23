@@ -44,11 +44,16 @@
       </div>
       <div id="lookLectures" class="look-lecture-list" aria-live="polite"></div>
     </section>
+
+    <section id="lookUnlistedNotes" class="panel" aria-labelledby="lookUnlistedNotesTitle" hidden>
+      <h2 id="lookUnlistedNotesTitle">未列出的课次笔记</h2>
+      <ul id="lookUnlistedNoteLinks"></ul>
+    </section>
   </main>
 
   <script id="lookInitialSnapshot" type="application/json">{{ initial_snapshot | tojson }}</script>
   <script src="{{ url_for('static', filename='js/main.js') }}"></script>
   <script src="{{ url_for('static', filename='js/look_lecture_presentation.js', v='lecture-title-v3') }}"></script>
-  <script src="{{ url_for('static', filename='js/look_course.js', v='course-review-state-v2') }}"></script>
+  <script src="{{ url_for('static', filename='js/look_course.js', v='course-review-state-v3') }}"></script>
 </body>
 </html>

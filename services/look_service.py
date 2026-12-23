@@ -14,6 +14,7 @@ import json
 import logging
 import re
 import time
+from threading import RLock
 from urllib.parse import unquote, urlparse
 import uuid
 
@@ -46,6 +47,14 @@ class LookBrowserUnavailableError(LookAuthError):
 
 class LookRequestError(LookError):
     pass
+
+
+class LookPermanentRequestError(LookRequestError):
+    """A Look read failed with a non-retryable client response."""
+
+    def __init__(self, message="", *, status_code=None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class LookTimeoutError(LookRequestError):
@@ -186,6 +195,7 @@ class LookService:
         self.config = config or load_look_service_config()
         self._session = requests.Session()
         self._session.headers.update({"User-Agent": self.config.user_agent})
+        self._request_lock = RLock()
         self._authenticated = False
         self._jwt_token = None
         self._userinfo = None
@@ -259,12 +269,13 @@ class LookService:
         if not token:
             raise LookAuthError("登录完成但未取得 Look 访问令牌")
 
-        for cookie in cookies:
-            name, value = cookie.get("name"), cookie.get("value")
-            if name and value:
-                self._session.cookies.set(name, value, domain=cookie.get("domain"), path=cookie.get("path") or "/")
+        with self._request_lock:
+            for cookie in cookies:
+                name, value = cookie.get("name"), cookie.get("value")
+                if name and value:
+                    self._session.cookies.set(name, value, domain=cookie.get("domain"), path=cookie.get("path") or "/")
+            self._session.headers.update({"Authorization": f"Bearer {token}", "accept-language": "zh_cn"})
         self._jwt_token = token
-        self._session.headers.update({"Authorization": f"Bearer {token}", "accept-language": "zh_cn"})
         self._authenticated = True
         self._userinfo = None
         self._lectures_by_id.clear()
@@ -278,10 +289,11 @@ class LookService:
     def _get_json(self, path, params=None, *, timeout=None):
         self._ensure_authenticated()
         try:
-            response = self._session.get(
-                f"{self.config.base_url}{path}", params=params,
-                timeout=timeout if timeout is not None else self.config.timeout_seconds,
-            )
+            with self._request_lock:
+                response = self._session.get(
+                    f"{self.config.base_url}{path}", params=params,
+                    timeout=timeout if timeout is not None else self.config.timeout_seconds,
+                )
         except requests.RequestException as exc:
             # A stalled response body arrives wrapped as a connection error, so the
             # chain decides whether this read can be retried as a timeout.
@@ -292,6 +304,12 @@ class LookService:
             self._authenticated = False
             raise LookAuthError("同济 Look 登录状态已失效，请重新登录")
         if response.status_code != 200:
+            if response.status_code == 408:
+                raise LookTimeoutError("同济 Look 响应超时，请稍后重试")
+            if 400 <= response.status_code < 500 and response.status_code not in {425, 429}:
+                raise LookPermanentRequestError(
+                    "同济 Look 请求无效或无权访问", status_code=response.status_code,
+                )
             raise LookRequestError("同济 Look 服务暂时不可用")
         try:
             data = response.json()
@@ -1033,10 +1051,12 @@ class LookService:
         media_type, content_type, probe_failed = (
             self._classify_media(url) if classify_media else ("", "", False)
         )
+        with self._request_lock:
+            cookies = self._session.cookies.get_dict()
         return ReplayResource(
             url=url,
             headers={"User-Agent": self.config.user_agent},
-            cookies=self._session.cookies.get_dict(),
+            cookies=cookies,
             media_type=media_type,
             content_type=content_type,
             probe_failed=probe_failed,
@@ -1045,7 +1065,8 @@ class LookService:
     def get_stream_params(self, video_url):
         """Return the active replay URL and FFmpeg-compatible request headers."""
         self._ensure_authenticated()
-        cookies = "; ".join(f"{key}={value}" for key, value in self._session.cookies.get_dict().items())
+        with self._request_lock:
+            cookies = "; ".join(f"{key}={value}" for key, value in self._session.cookies.get_dict().items())
         return str(video_url), f"Cookie: {cookies}\r\nUser-Agent: {self.config.user_agent}\r\n"
 
     def get_ppt_snapshots(self, course_id, lecture_id, per_page=100, max_pages=20):
@@ -1084,7 +1105,8 @@ class LookService:
 
     def download_snapshot(self, image_url):
         try:
-            response = self._session.get(str(image_url), timeout=self.config.timeout_seconds)
+            with self._request_lock:
+                response = self._session.get(str(image_url), timeout=self.config.timeout_seconds)
             if response.status_code == 200 and response.content:
                 return response.content
         except requests.RequestException as exc:
@@ -1146,8 +1168,9 @@ class LookService:
 
     def close(self):
         """Discard an in-memory Look session when its LectureMate user logs out."""
-        self._session.headers.pop("Authorization", None)
-        self._session.cookies.clear()
+        with self._request_lock:
+            self._session.headers.pop("Authorization", None)
+            self._session.cookies.clear()
         self._authenticated = False
         self._jwt_token = None
         self._userinfo = None

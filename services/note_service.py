@@ -12,7 +12,7 @@ from services.artifact_service import ArtifactAccessError, artifact_reference_fo
 from services.audio_file_lock import audio_file_lock
 from services.auth_service import current_user_id, current_username
 from services.folder_service import find_user_folder, read_folders, validate_folder_id
-from services.storage_service import read_json_list, write_json_list
+from services.storage_service import atomic_write_json, read_json_list, write_json_list
 from utils.config import AUDIO_OUTPUT_FOLDER, DATA_FILE, UPLOAD_FOLDER
 from utils.file_utils import audio_filename_from_reference, audio_url_for, normalize_audio_filename, output_audio_url_for
 from utils.time import now_text
@@ -20,6 +20,7 @@ from utils.time import now_text
 
 _note_mutation_lock = RLock()
 COURSE_REVIEW_NOTE = "course_review"
+_LOOK_DISPLAY_SOURCE_KEYS = ("course_name", "lecture_name", "lecture_date", "lecture_date_source", "lecture_sequence_label")
 
 
 class NoteConflictError(RuntimeError):
@@ -388,34 +389,70 @@ def _note_summary_from_raw(note, preview_length=240):
 
 def read_note_summaries():
     """Read only fields needed by list views and folder counts."""
-    return [
-        summary
-        for summary in (_note_summary_from_raw(item) for item in read_json_list(DATA_FILE, "笔记数据读取失败"))
-        if summary["note_state"] != "deleted" and summary["source_type"] != COURSE_REVIEW_NOTE
-    ]
+    summaries = []
+    for raw in read_json_list(DATA_FILE, "笔记数据读取失败"):
+        if not isinstance(raw, dict):
+            raw = {}
+        if normalize_source_type(raw.get("source_type")) == "look" and raw.get("note_state") != "deleted":
+            raw = _active_look_projection(raw)
+            if raw is None:
+                continue
+        summary = _note_summary_from_raw(raw)
+        if summary["note_state"] != "deleted" and summary["source_type"] != COURSE_REVIEW_NOTE:
+            summaries.append(summary)
+    return summaries
 
 
-def _active_look_projection(note, *, require_publication=False):
-    if note["source_type"] != "look" or note["note_state"] == "deleted":
-        return note
+def _look_note_root(note):
     source = note.get("source") or {}
-    if not all(source.get(key) for key in ("account_id", "course_id", "lecture_id")):
-        return note
-    from services.lecture_manifest_service import ManifestValidationError, generation_dir, read_manifest
-    from services.lecture_processing_service import LectureProcessingService
 
     def segment(value):
         return base64.urlsafe_b64encode(str(value).encode("utf-8")).decode("ascii").rstrip("=")
 
+    return (AUDIO_OUTPUT_FOLDER / "users" / note["user_id"] / "look" / "accounts" / segment(source["account_id"])
+            / "courses" / segment(source["course_id"]) / "lectures" / segment(source["lecture_id"]))
+
+
+def _apply_active_display(note, display):
+    projected = dict(note)
+    if note.get("title_origin") != "user":
+        if isinstance(display.get("title"), str):
+            projected["title"] = display["title"]
+        if isinstance(display.get("title_origin"), str):
+            projected["title_origin"] = display["title_origin"]
+    display_source = display.get("source") if isinstance(display.get("source"), dict) else {}
+    source = dict(note.get("source")) if isinstance(note.get("source"), dict) else {}
+    for key in _LOOK_DISPLAY_SOURCE_KEYS:
+        value = display_source.get(key)
+        if not isinstance(value, str):
+            continue
+        if value:
+            source[key] = value
+        else:
+            source.pop(key, None)
+    projected["source"] = source
+    return projected
+
+
+def _active_look_projection(note, *, require_publication=False, include_active_display=True):
+    if normalize_source_type(note.get("source_type")) != "look" or note.get("note_state") == "deleted":
+        return note
+    source = note.get("source") if isinstance(note.get("source"), dict) else {}
+    if not note.get("user_id") or not all(source.get(key) for key in ("account_id", "course_id", "lecture_id")):
+        return note
+    from services.lecture_manifest_service import ManifestValidationError, generation_dir, published_display, read_manifest
+    from services.lecture_processing_service import LectureProcessingService
+
     identity = {"owner_user_id": note["user_id"], "account_id": source["account_id"],
                 "course_id": source["course_id"], "lecture_id": source["lecture_id"]}
-    root = (AUDIO_OUTPUT_FOLDER / "users" / note["user_id"] / "look" / "accounts" / segment(source["account_id"])
-            / "courses" / segment(source["course_id"]) / "lectures" / segment(source["lecture_id"]))
+    root = _look_note_root(note)
+    artifacts = note.get("artifacts") if isinstance(note.get("artifacts"), dict) else {}
     # A previously published generation is not visible without its manifest.
     if not (root / "manifest.json").is_file():
-        return None if require_publication or any("/generations/" in ref for ref in note["artifacts"].values()) else note
+        return None if require_publication or any(isinstance(ref, str) and "/generations/" in ref for ref in artifacts.values()) else note
     try:
-        active = (read_manifest(root, identity) or {}).get("active_result") or {}
+        manifest = read_manifest(root, identity) or {}
+        active = manifest.get("active_result") or {}
         if active.get("note_id") != note["id"]:
             raise ValueError("Unpublished Look Note")
         generation = generation_dir(root, active["run_id"])
@@ -438,6 +475,10 @@ def _active_look_projection(note, *, require_publication=False):
         projected = {**note, "artifacts": artifacts, "analysis": normalize_analysis(analysis)}
         if note.get("content_origin") != "user_modified":
             projected["content"] = (generation / "notes.md").read_text(encoding="utf-8").strip()
+        if include_active_display:
+            display = published_display(manifest)
+            if display is not None:
+                projected = _apply_active_display(projected, display)
         return projected
     except (ManifestValidationError, RuntimeError, ValueError, KeyError, OSError, UnicodeError, TypeError):
         return None
@@ -448,7 +489,7 @@ def write_notes(notes, *, restore_note_id="", delete_note_id="", updated_note_id
     with _note_mutation_lock:
         normalized = [normalize_note(note) for note in notes
                       if not isinstance(note, dict) or note.get("source_type") != COURSE_REVIEW_NOTE]
-        normalized = [(_active_look_projection(note) or note) if note.get("note_state") != "deleted" else note for note in normalized]
+        normalized = [(_active_look_projection(note, include_active_display=False) or note) if note.get("note_state") != "deleted" else note for note in normalized]
         existing = {str(item.get("id") or ""): item for item in read_json_list(DATA_FILE, "笔记数据读取失败") if isinstance(item, dict)}
         deleted = {key: item for key, item in existing.items() if item.get("source_type") == "look" and item.get("note_state") == "deleted" and key != restore_note_id}
         persisted = []
@@ -988,6 +1029,22 @@ def _output_reference(output, filename, owner_user_id):
         return ""
 
 
+def read_look_display(output):
+    path = Path(output) / "lecture_display.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if (not isinstance(payload, dict)
+            or not isinstance(payload.get("title"), str)
+            or not isinstance(payload.get("title_origin"), str)
+            or not isinstance(payload.get("source"), dict)
+            or any(not isinstance(key, str) or not isinstance(value, str)
+                   for key, value in payload["source"].items())):
+        return None
+    return payload
+
+
 def create_or_update_look_note(user_id, course_id, lecture_id, output_dir, *, course_name="", lecture_name="", lecture_date="", lecture_date_source="", lecture_sequence_label="", account_id="", username="", restore_deleted=False, expected_deleted_note=None, expected_deleted_token=None, before_sync=None, note_id=""):
     """Persist one user-scoped Note for a processed Look lecture without rerunning ASR."""
     with _note_mutation_lock:
@@ -1017,15 +1074,57 @@ def create_or_update_look_note(user_id, course_id, lecture_id, output_dir, *, co
             "transcript_txt": "transcript.txt", "transcript_srt": "transcript.srt", "transcript_json": "transcript.json",
             "timeline": "timeline.txt", "slides_index": "slides/index.json",
         }.items()}
+        generated_content = _read_text(output / "notes.md")
+        keep_user_content = bool(existing and existing.get("content_origin") == "user_modified")
+        display_title = str(lecture_name or (existing or {}).get("title") or lecture_id)
+        display_title_origin = "generated"
         source = {"course_id": str(course_id), "lecture_id": str(lecture_id), "course_name": course_name,
                   "lecture_name": lecture_name, "lecture_date": lecture_date, "lecture_date_source": lecture_date_source,
                   "lecture_sequence_label": lecture_sequence_label, "account_id": account_id}
-        generated_content = _read_text(output / "notes.md")
-        keep_user_content = bool(existing and existing.get("content_origin") == "user_modified")
+        manifest = None
+        manifest_failed = False
+        active_generation = False
+        committed_display = None
+        if output.parent.name == "generations":
+            try:
+                from services.lecture_manifest_service import published_display, read_manifest
+
+                manifest = read_manifest(output.parent.parent, {
+                    "owner_user_id": str(user_id), "account_id": account_id,
+                    "course_id": str(course_id), "lecture_id": str(lecture_id),
+                })
+                active = manifest.get("active_result") if isinstance(manifest, dict) else None
+                active_generation = isinstance(active, dict) and active.get("run_id") == output.name
+                if active_generation:
+                    committed_display = published_display(manifest)
+            except Exception:
+                manifest_failed = True
+        active = manifest.get("active_result") if isinstance(manifest, dict) else None
+        if active_generation:
+            display_source = committed_display.get("source") if isinstance(committed_display, dict) else existing_source
+            display_title = str((committed_display or {}).get("title") or (existing or {}).get("title") or lecture_id)
+            display_title_origin = str((committed_display or {}).get("title_origin") or "generated")
+            for key in _LOOK_DISPLAY_SOURCE_KEYS:
+                source[key] = str((display_source or {}).get(key) or "")
+        display = {
+            "title": display_title,
+            "title_origin": display_title_origin,
+            "source": {key: str(source.get(key) or "") for key in _LOOK_DISPLAY_SOURCE_KEYS},
+        }
+        if not active_generation and not manifest_failed:
+            atomic_write_json(output / "lecture_display.json", display)
+        preserve_existing_display = bool(existing) and (
+            manifest_failed or (
+                isinstance(active, dict) and active.get("display") is None
+                and not (active_generation and committed_display is not None)))
         if existing and existing.get("title_origin") == "user":
-            title, title_origin = existing.get("title") or str(lecture_name or lecture_id), "user"
+            title, title_origin = existing.get("title") or display_title, "user"
+        elif existing and preserve_existing_display:
+            title, title_origin = existing.get("title") or display_title, existing.get("title_origin") or "generated"
         else:
-            title, title_origin = str(lecture_name or (existing or {}).get("title") or lecture_id), "generated"
+            title, title_origin = display_title, display_title_origin
+        if existing and preserve_existing_display:
+            source = {**source, **{key: existing_source.get(key, "") for key in _LOOK_DISPLAY_SOURCE_KEYS}}
         if existing and note_id and existing["id"] != note_id:
             raise LookNoteIdentityConflictError("课堂笔记与已发布结果身份不一致")
         note = {**(existing or {}), "id": (existing or {}).get("id") or note_id or str(uuid.uuid4()), "title": title,

@@ -223,7 +223,7 @@ npm ci
 npm run build
 ```
 
-1. **安装**：运行 `dist\智能语音笔记系统 Setup 1.0.0.exe`。机器上若还有旧测试版，先在「应用和功能」卸载；NSIS 静默安装可加 `/S /D=<目录>`，前提是 `%TEMP%` 可写。
+1. **安装**：运行 `dist\LectureMate-Setup-1.0.0-Chromium.exe`。确认安装向导、Windows 已安装应用以及开始菜单和桌面快捷方式显示 `LectureMate`。机器上若还有旧测试版，先在「应用和功能」卸载；NSIS 静默安装可加 `/S /D=<目录>`，前提是 `%TEMP%` 可写。
 2. **启动**：从开始菜单启动，等待 `GET /api/health` 返回 200，并确认响应中的 `pid` 等于本次 `backend.exe` 的进程号；确认 `resources\backend\backend.exe`、`resources\ffmpeg\ffmpeg.exe`、`resources\config.bundle.json` 存在，数据目录与 `logs\lecture-processing.log` 已创建。
    同济认证在没有 Playwright 用户缓存、也未设置 `PLAYWRIGHT_BROWSERS_PATH` 的 Windows 测试用户下验收。安装包中的浏览器应位于 `resources\backend\_internal\playwright\driver\package\.local-browsers`，账号绑定应能走到同济 IAM。最终绑定与课程读取使用测试者自己的同济账号验收。
 3. **端口冲突**：先用任意程序监听 5123 再启动应用，应用应直接提示端口被占用并退出，不启动后端、不打开窗口，`backend.log` 记录同一原因；关闭占用方后可正常启动。

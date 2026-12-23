@@ -1,7 +1,9 @@
 import base64
 import hashlib
 import json
+import logging
 import re
+import uuid
 from pathlib import PurePosixPath
 from urllib.parse import urlencode, urlsplit
 
@@ -10,11 +12,12 @@ from flask import Blueprint, Response, current_app, has_app_context, request, ur
 from services.audio_service import AudioProcessingError, AudioService, ReplayResourceExpiredError
 from services.bcut_asr_service import BcutASRError, BcutTranscriptionService
 from services.course_review_service import ReviewOutlineError, process_review_task, read_review_outline, validate_review_selection
-from services.lecture_pipeline import LecturePipeline
+from services.lecture_pipeline import LecturePipeline, read_notes_status
 from services.lecture_analysis_service import AnalysisSchemaError, canonicalize_class_analysis
 from services.lecture_manifest_service import ManifestValidationError, generation_dir, interrupt_attempt, read_manifest
 from services.lecture_processing_admission import LectureAdmissionError
 from services.lecture_processing_service import LectureAlreadyProcessingError, LectureProcessingService
+from services.lecture_recovery_service import read_staging_recovery
 from services.processing_task_runtime import enqueue_processing_task, get_processing_task_service
 from services.processing_task_service import TaskRetryNotQueuedError
 from services.note_service import (LookNoteIdentityConflictError, check_look_note_identity,
@@ -61,10 +64,11 @@ from utils.config import AUDIO_OUTPUT_FOLDER
 from utils.config import DATA_FILE
 from utils.config import LOOK_SEARCH_PROCESSING_ENABLED
 from services.storage_service import read_json_list
-from services.processing_diagnostics import processing_error
+from services.processing_diagnostics import ERROR_MESSAGES, log_processing_event, processing_error
 
 
 look_bp = Blueprint("look", __name__, url_prefix="/api/look")
+logger = logging.getLogger(__name__)
 _RESOURCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _lecture_processing = LectureProcessingService()
 
@@ -115,13 +119,8 @@ def _llm_result_status(output, attempt):
         return {"notes_status": "not_started", "notes_error": "", "analysis_status": "not_started", "analysis_error": ""}
     generation = output / "generations" / run_id
     stage = generation if generation.is_dir() else output / ".staging" / run_id
-    try:
-        transcript = json.loads((stage / "transcript.json").read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        transcript = {}
-    if not isinstance(transcript, dict):
-        transcript = {}
-    notes_status = transcript.get("notes_status") if transcript.get("notes_status") in {"success", "failed"} else "not_started"
+    notes = read_notes_status(stage)
+    notes_status = notes["notes_status"]
     try:
         analysis = json.loads((stage / "lecture_analysis.json").read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -135,24 +134,31 @@ def _llm_result_status(output, attempt):
     except AnalysisSchemaError:
         valid_class_analysis = False
     overview_status = analysis.get("overview_status")
-    if overview_status not in {"success", "failed"}:
+    if "overview_status" in analysis and not isinstance(overview_status, str):
+        overview_status = "not_started"
+    elif overview_status not in {"success", "failed"}:
         overview_status = "success" if valid_class_analysis else "not_started"
     notifications_status = analysis.get("notifications_status")
-    if notifications_status not in {"success", "failed"}:
+    if "notifications_status" in analysis and not isinstance(notifications_status, str):
+        notifications_status = "not_started"
+    elif notifications_status not in {"success", "failed"}:
         notifications_status = "success" if isinstance(analysis.get("notifications"), list) else "not_started"
+    analysis_state = analysis.get("status")
+    if not isinstance(analysis_state, str):
+        analysis_state = ""
     if (
-        analysis.get("status") == "success"
+        analysis_state == "success"
         and valid_class_analysis
         and isinstance(analysis.get("notifications"), list)
     ):
         analysis_status, analysis_error = "success", ""
-    elif analysis.get("status") in {"partial", "failed", "fallback"}:
+    elif analysis_state in {"partial", "failed", "fallback"}:
         analysis_status, analysis_error = "failed", str(analysis.get("error") or "模型服务请求失败")
     else:
         analysis_status, analysis_error = "not_started", ""
     return {
         "notes_status": notes_status,
-        "notes_error": str(transcript.get("notes_error") or "") if notes_status == "failed" else "",
+        "notes_error": notes["notes_error"],
         "analysis_status": analysis_status,
         "analysis_error": analysis_error,
         "overview_status": overview_status,
@@ -177,11 +183,12 @@ def restorable_generation(output, identity, manifest):
     return generation
 
 
-def lecture_result_payload_for_output(output, user_id="", course_id="", lecture_id="", account_id="", recover_note=True, metadata=None, *, lease_owner=False):
+def lecture_result_payload_for_output(output, user_id="", course_id="", lecture_id="", account_id="", recover_note=True, metadata=None, *, lease_owner=False, task_service=None):
     note = find_note_by_source(read_notes(), user_id, "look", course_id, lecture_id, account_id) if user_id and account_id and course_id and lecture_id else None
     note_status = "deleted" if note and note.get("note_state") == "deleted" else "active" if note else "not_created"
     note_fields = {
         "note_status": note_status, "note_id": note["id"] if note_status == "active" else "",
+        "note_title": note.get("title", "") if note_status == "active" else "",
         "note_restore_available": False, "note_regenerate_available": False,
         "restore_reason": "没有可恢复的完整处理结果，请重新处理课程。" if note_status == "deleted" else "当前没有可恢复的已删除笔记。",
         "regenerate_reason": "当前没有可复用的转写结果，请先处理课程。",
@@ -217,7 +224,40 @@ def lecture_result_payload_for_output(output, user_id="", course_id="", lecture_
         if active:
             active = {**active, "note_status": note_fields["note_status"], "note_id": note_fields["note_id"]}
         locked = not lease_owner and _lecture_processing.is_processing(identity)
-        interrupted = latest.get("status") == "processing" and not locked
+        # A deferred (waiting_retry) task released its lease while waiting for
+        # the Bcut result query, and a task that was claimed by the worker and
+        # then interrupted by a process exit keeps its waiting record: both own
+        # the lecture even without the physical run lease. The first deferral is
+        # persisted as the waiting_retry status (record with token) while the
+        # run lock is still held, so no window exists with a released lock and
+        # a task that does not show as waiting.
+        task_owner = False
+        if not locked:
+            try:
+                source = {"account_id": str(account_id), "course_id": str(course_id), "lecture_id": str(lecture_id)}
+                service = task_service if task_service is not None else get_processing_task_service()
+                owned = service.list_owned(user_id)
+            except (OSError, TypeError, ValueError):
+                # The task list could not be read: ownership is unknown. Never
+                # write the attempt as interrupted on a failed read; only a
+                # confirmed active task keeps the lecture as running.
+                task_owner = None
+                locked = False
+            else:
+                # ``any()`` is False when the table was read and no task owns
+                # the lecture; it must stay a bool so a successful empty read
+                # is not confused with the ``None`` used for a failed read.
+                task_owner = bool(any(
+                    task.get("source") == source
+                    and (task.get("status") in {"queued", "running", "waiting_retry"}
+                         or (task.get("status") == "interrupted" and isinstance(task.get("waiting_retry"), dict)))
+                    for task in owned
+                ))
+                locked = task_owner
+        # ``task_owner is False`` only when the task list was read and no task
+        # owns the lecture; ``None`` (read failed) must never be treated as
+        # "nobody owns it".
+        interrupted = latest.get("status") == "processing" and not locked and task_owner is False
         if interrupted:
             latest = interrupt_attempt(output, identity) or {}
             manifest = read_manifest(output, identity) or manifest
@@ -248,6 +288,42 @@ def lecture_result_payload_for_output(output, user_id="", course_id="", lecture_
                 else:
                     note_fields["note_regenerate_available"] = True
                     note_fields["regenerate_reason"] = ""
+        checkpoint_root = output / "generations" / str(latest.get("run_id") or "")
+        if not checkpoint_root.is_dir():
+            checkpoint_root = output / ".staging" / str(latest.get("run_id") or "")
+        resume_available = bool(LectureProcessingService._verified_transcript_checkpoint(
+            checkpoint_root, identity, latest.get("artifacts", {}),
+        ))
+        retryable = not locked and status in {"partial", "failed", "interrupted"}
+        payload = {
+            "status": status, "processing_status": status, **note_fields,
+            "stage": latest.get("stage", ""), "is_running": locked, "retryable": retryable,
+            "resume_available": resume_available, "latest_attempt": latest or None,
+            "active_result": active, "active_result_available": active_available,
+            "stale": False, "can_resume": retryable,
+            "can_force": active_available, "artifacts": (active or {}).get("artifacts", {}),
+        }
+        payload.update(_llm_result_status(output, latest))
+        if status in {"failed", "partial", "interrupted"}:
+            payload["message"] = (latest.get("error") or {}).get("message") or "课堂处理未完成，请重试原任务或重新发起处理"
+            if active_available:
+                payload["message"] += "；之前的结果仍可使用"
+        if active_available:
+            generation = output / "generations" / active["run_id"]
+            relative = generation.relative_to(AUDIO_OUTPUT_FOLDER).as_posix()
+            for key, response_key, filename in (
+                ("transcript_txt", "transcript_url", "transcript.txt"),
+                ("transcript_srt", "srt_url", "transcript.srt"),
+                ("transcript_json", "transcript_json_url", "transcript.json"),
+                ("timeline", "timeline_url", "timeline.txt"),
+                ("notes", "notes_url", "notes.md"),
+                ("analysis", "analysis_url", "lecture_analysis.json"),
+            ):
+                if (generation / filename).is_file():
+                    payload[response_key] = f"/outputs/{relative}/{filename}"
+            if (generation / "slides" / "index.json").is_file():
+                payload["slides_index_url"] = f"/outputs/{relative}/slides/index.json"
+        return payload
         checkpoint_root = output / "generations" / str(latest.get("run_id") or "")
         if not checkpoint_root.is_dir():
             checkpoint_root = output / ".staging" / str(latest.get("run_id") or "")
@@ -338,7 +414,7 @@ def course_result_payloads(user_id, account_id, course_id):
 
 def _lecture_cache_state(payload):
     fields = (
-        "status", "processing_status", "note_status", "note_id", "note_restore_available",
+        "status", "processing_status", "note_status", "note_id", "note_title", "note_restore_available",
         "note_regenerate_available", "restore_reason", "regenerate_reason", "has_processing_history",
         "has_completed_generation", "stage", "is_running", "retryable", "resume_available",
         "active_result_available", "stale", "can_resume", "can_force", "notes_status", "notes_error",
@@ -652,7 +728,7 @@ def _generation_artifacts(output):
     }
 
 
-def process_manifest_lecture(manager, user_id, account_id, course_id, lecture_id, *, operation="process", retry_run_id=None, on_stage_change=None, on_metadata=None, username="", restore_deleted_token_override=None):
+def process_manifest_lecture(manager, user_id, account_id, course_id, lecture_id, *, operation="process", retry_run_id=None, on_stage_change=None, on_metadata=None, username="", restore_deleted_token_override=None, on_deferred_retry=None, max_wait_seconds=None, poll_budget=None, on_poll_state=None, waiting_state=None, allow_waiting_resume=None, verify_task_claim=None, task_retry=False):
     output = account_output_dir(user_id, account_id, course_id, lecture_id)
     identity = {"owner_user_id": str(user_id), "account_id": str(account_id), "course_id": str(course_id), "lecture_id": str(lecture_id)}
     original_note = find_note_by_source(read_notes(), user_id, "look", course_id, lecture_id, account_id)
@@ -671,10 +747,20 @@ def process_manifest_lecture(manager, user_id, account_id, course_id, lecture_id
     metadata = {key: metadata[key] for key in ("course_name", "lecture_name", "lecture_sequence_label", "lecture_date", "lecture_date_source") if key in metadata}
     if on_metadata:
         on_metadata(metadata)
-    def run_pipeline(stage, checkpoint, report_stage):
+    def run_pipeline(stage, checkpoint, report_stage, on_deferred_retry=None, max_wait_seconds=None,
+                     poll_budget=None, on_poll_state=None, waiting_state=None):
         def run(service):
-            return LecturePipeline(BcutTranscriptionService()).process(
-                service, course_id, lecture_id, stage, metadata=identity, resume_transcript=checkpoint, stage_reporter=report_stage, operation=operation,
+            pipeline = LecturePipeline(BcutTranscriptionService())
+
+            def replay_provider():
+                return manager.call(user_id, account_id, lambda current: current.get_replay_resource(course_id, lecture_id))
+
+            return pipeline.process(
+                service, course_id, lecture_id, stage, metadata=identity, resume_transcript=checkpoint,
+                stage_reporter=report_stage, operation=operation, replay_provider=replay_provider,
+                recovery_callback=getattr(report_stage, "record_recovery", None),
+                on_deferred_retry=on_deferred_retry, max_wait_seconds=max_wait_seconds,
+                poll_budget=poll_budget, on_poll_state=on_poll_state, waiting_state=waiting_state,
             )
         return run(None) if operation == "regenerate" else manager.call(user_id, account_id, run)
 
@@ -698,6 +784,9 @@ def process_manifest_lecture(manager, user_id, account_id, course_id, lecture_id
         on_stage_change=on_stage_change, operation=operation, retry_run_id=retry_run_id,
         restore_deleted_token=restore_deleted_token, rollback_note=rollback_note,
         before_publish=(lambda: current_look_lecture_access(manager, user_id, account_id, course_id, lecture_id)) if operation == "regenerate" else None,
+        on_deferred_retry=on_deferred_retry, max_wait_seconds=max_wait_seconds,
+        poll_budget=poll_budget, on_poll_state=on_poll_state, waiting_state=waiting_state,
+        allow_waiting_resume=allow_waiting_resume, verify_task_claim=verify_task_claim, task_retry=task_retry,
     )
     payload = lecture_result_payload_for_output(output, user_id, course_id, lecture_id, account_id, recover_note=False, metadata=metadata)
     return payload, started
@@ -719,6 +808,169 @@ class ProcessingTaskExecutionError(RuntimeError):
     def __init__(self, code, message, detail=""):
         super().__init__(message)
         self.task_error = {"code": code, "message": message, "detail": detail}
+
+
+_ASR_RESTRICTED_WAIT_DETAIL = "进度已保存，无需重新上传音频"
+
+
+def _defer_access_restricted(task, exc, *, record_recovery=None, run_id=None):
+    """Decide whether an HTTP 412 on the existing Bcut task waits or fails.
+
+    Only a Look task that already persisted a remote task id can wait. Manual
+    verification stops immediately; the 10/20/30 second retry budget, the
+    next allowed time and the remote task binding live on the task record so
+    they survive requeues, restarts and normal responses. Returns the waiting
+    record (the worker parks the task) or ``None`` (the 412 fails as-is).
+    """
+    from services.bcut_asr_service import poll_budget_snapshot
+    import time as _time
+    from utils.config import (BCUT_ASR_ACCESS_RESTRICTED_RETRY_DELAYS_SECONDS, BCUT_ASR_MAX_WAIT_SECONDS,
+                              BCUT_ASR_POLL_LIMIT)
+
+    remote_task_id = str(getattr(exc, "remote_task_id", "") or "")
+    if not remote_task_id:
+        return None
+    code = "ASR_ACCESS_RESTRICTED"
+    if getattr(exc, "manual_verification_required", False):
+        # Manual verification stops automatic retry. The dedicated code and
+        # prompt must survive the whole chain (processing_error reads
+        # ``exc.code`` first), so both are set on the exception.
+        exc.code = "ASR_ACCESS_RESTRICTED_VERIFICATION"
+        exc.task_error = {"code": "ASR_ACCESS_RESTRICTED_VERIFICATION",
+                          "message": ERROR_MESSAGES["ASR_ACCESS_RESTRICTED_VERIFICATION"]}
+        return None
+    task_id = task.get("id")
+    current = get_processing_task_service().get(task_id) or task
+    if current.get("status") != "running":
+        return None
+    source = current.get("source") or {}
+    output = account_output_dir(current.get("owner_user_id"), source.get("account_id"),
+                                source.get("course_id"), source.get("lecture_id"))
+    identity = {"owner_user_id": str(current.get("owner_user_id")), "account_id": str(source.get("account_id")),
+                "course_id": str(source.get("course_id")), "lecture_id": str(source.get("lecture_id"))}
+    manifest = read_manifest(output, identity) or {}
+    latest = manifest.get("latest_attempt") or {}
+    active = manifest.get("active_result") or {}
+    bound_run_id = current.get("run_id") or run_id or latest.get("run_id") or ""
+    if not bound_run_id or latest.get("run_id") != bound_run_id:
+        # The run changed (or was never created): the remote task cannot be
+        # confirmed for this attempt, so fail instead of guessing.
+        return None
+    if (active.get("run_id") or "") == bound_run_id and latest.get("status") == "completed":
+        return None
+    manifest_recovery = latest.get("recovery") or {}
+    manifest_remote = str(((manifest_recovery.get("remote_task") or {}).get("task_id")) or "")
+    if manifest_remote and manifest_remote != remote_task_id:
+        return None
+    # The private recovery record lives in the run's staging directory, not in
+    # the lecture root. The same standard reader as the deferred resume checks
+    # identity, run id and submission state; a missing, damaged or conflicting
+    # record refuses automatic recovery instead of falling back to a new upload.
+    private_recovery, private_state = read_staging_recovery(output, identity, bound_run_id)
+    if private_state == "missing":
+        return None
+    if private_state != "ok":
+        # A damaged private record cannot confirm the remote task: fail
+        # closed instead of falling back to a new upload.
+        return None
+    private_remote = str(((private_recovery.get("remote_task") or {}).get("task_id")) or "")
+    if private_remote != remote_task_id:
+        return None
+
+    now = _time.time()
+    previous = current.get("waiting_retry") if isinstance(current.get("waiting_retry"), dict) else {}
+    same_binding = (
+        previous.get("remote_task_id") == remote_task_id
+        and previous.get("run_id") == bound_run_id
+        and previous.get("task_id") == current.get("id")
+    )
+    delays = tuple(float(value) for value in BCUT_ASR_ACCESS_RESTRICTED_RETRY_DELAYS_SECONDS)
+    retry_count = int(previous.get("retry_count") or 0) if same_binding else 0
+    first_restricted_at = previous.get("first_restricted_at") if same_binding else now
+    if not isinstance(first_restricted_at, (int, float)):
+        first_restricted_at = now
+    poll_started_at = previous.get("poll_started_at") if same_binding else None
+    if not isinstance(poll_started_at, (int, float)) or isinstance(poll_started_at, bool):
+        poll_started_at = None
+    # The result-polling budget (original absolute deadline, original polling
+    # start and queries already spent) is owned by the task: it survives
+    # deferral, re-queue, transient network errors and ordinary pending
+    # responses. The latest value reported by the poller travels on the
+    # exception; older records are the fallback.
+    reported = getattr(exc, "poll_budget", None)
+    reported_budget = poll_budget_snapshot(state=reported) if isinstance(reported, dict) and reported else {}
+    reported_deadline = reported_budget.get("deadline_at")
+    reported_started = reported_budget.get("poll_started_at")
+    previous_deadline = previous.get("deadline_at") if same_binding else None
+    deadlines = [float(value) for value in (reported_deadline, previous_deadline)
+                 if isinstance(value, (int, float)) and not isinstance(value, bool)]
+    started_candidates = [float(value) for value in (poll_started_at, reported_started)
+                          if isinstance(value, (int, float)) and not isinstance(value, bool)]
+    if deadlines:
+        # Never later than the original deadline: a recovery cannot regain a
+        # fresh polling budget.
+        deadline = min(deadlines)
+        if started_candidates:
+            poll_started_at = min(started_candidates)
+        else:
+            poll_started_at = deadline - float(BCUT_ASR_MAX_WAIT_SECONDS or 0)
+    else:
+        # No poll budget recorded yet (first restriction before any poll state
+        # was persisted): the budget starts now with the configured total wait.
+        poll_started_at = min(started_candidates) if started_candidates else now
+        deadline = now + float(BCUT_ASR_MAX_WAIT_SECONDS or 0)
+    reported_attempts = int(reported_budget.get("poll_attempts") or 0)
+    previous_attempts = int(previous.get("poll_attempts") or 0) if same_binding else 0
+    poll_attempts = max(reported_attempts, previous_attempts)
+    reported_limit = reported.get("poll_limit") if isinstance(reported, dict) else None
+    previous_limit = previous.get("poll_limit") if same_binding else None
+    poll_limit = next((int(value) for value in (reported_limit, previous_limit)
+                       if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 1),
+                      int(BCUT_ASR_POLL_LIMIT or 0))
+    if poll_limit and poll_attempts >= poll_limit:
+        # No result query may be sent any more: a deferred resume would be
+        # refused by the cumulative poll quota and only end as ASR_TIMEOUT, so
+        # the restriction stays the terminal ASR_ACCESS_RESTRICTED failure.
+        exc.task_error = {"code": code, "message": ERROR_MESSAGES.get(code, "转写服务暂时限制访问，自动恢复未成功，请稍后重试原任务")}
+        return None
+    if retry_count >= len(delays):
+        exc.task_error = {"code": code, "message": ERROR_MESSAGES.get(code, "转写服务暂时限制访问，自动恢复未成功，请稍后重试原任务")}
+        return None
+    delay = delays[retry_count]
+    server_wait = getattr(exc, "retry_after_seconds", None)
+    if isinstance(server_wait, (int, float)) and server_wait > delay:
+        delay = float(server_wait)
+    next_at = now + delay
+    if next_at > deadline:
+        exc.task_error = {"code": code, "message": ERROR_MESSAGES.get(code, "转写服务暂时限制访问，自动恢复未成功，请稍后重试原任务")}
+        return None
+    retry_count += 1
+    waiting = {
+        "task_id": current.get("id"),
+        "run_id": bound_run_id,
+        # The run's own operation: a deferred resume continues this run even
+        # when the task is an ordinary process resuming a failed reprocess.
+        # Prefer the attempt's recorded operation; the task's operation is the
+        # same in every other case and is the only value when the attempt does
+        # not record one.
+        "operation": str(latest.get("operation") or current.get("operation") or "process"),
+        "remote_task_id": remote_task_id,
+        "retry_count": retry_count,
+        "retry_limit": len(delays),
+        "delay_seconds": round(delay, 3),
+        "requested_at": now,
+        "next_at": next_at,
+        "first_restricted_at": first_restricted_at,
+        "poll_started_at": poll_started_at,
+        "poll_attempts": poll_attempts,
+        "poll_limit": poll_limit,
+        "deadline_at": deadline,
+        "stage": current.get("stage") or "transcribing",
+    }
+    log_processing_event("bcut_access_restricted_deferred", stage=waiting["stage"], run_id=bound_run_id,
+                         retry_count=retry_count, retry_limit=len(delays), delay_seconds=round(delay, 3),
+                         next_at=next_at)
+    return waiting
 
 
 def process_processing_task(task, report):
@@ -749,9 +1001,179 @@ def process_processing_task(task, report):
     def on_metadata(metadata):
         get_processing_task_service().update_display(task["id"], metadata)
 
+    waiting_delivered = {"record": None}
+
+    def deliver_waiting_retry(waiting):
+        # Called from the pipeline while it still holds the lecture run lock:
+        # the complete waiting record (with its token) is persisted as the
+        # task's ``waiting_retry`` status in one write before the lock is
+        # released, so a lecture read can never observe a running task without
+        # it (which would write the attempt as interrupted). The worker only
+        # wakes its scheduler afterwards and never writes the record again.
+        if waiting_delivered["record"] is None:
+            record = dict(waiting)
+            if task.get("waiting_retry") is None and not record.get("claimed_at"):
+                # The task-center retry moved the interrupted claimed task to
+                # running without its waiting record; this attempt resumes the
+                # same round, so mark it as already claimed (the original
+                # deadline and queries spent stay).
+                from services.processing_task_service import now_text
+                record["claimed_at"] = now_text()
+            # Keep the poll budget already persisted on the running task (for
+            # example by record_poll_state after an ordinary pending response)
+            # together with the deferral decision.
+            persisted = task.get("waiting_retry") if isinstance(task.get("waiting_retry"), dict) else {}
+            if persisted.get("deadline_at") is not None:
+                if record.get("deadline_at") is None:
+                    record["deadline_at"] = persisted.get("deadline_at")
+                elif isinstance(record.get("deadline_at"), (int, float)) and isinstance(persisted.get("deadline_at"), (int, float)):
+                    record["deadline_at"] = min(record["deadline_at"], persisted["deadline_at"])
+            if persisted.get("poll_started_at") is not None and record.get("poll_started_at") is None:
+                record["poll_started_at"] = persisted.get("poll_started_at")
+            if persisted.get("poll_limit") is not None and record.get("poll_limit") is None:
+                record["poll_limit"] = persisted.get("poll_limit")
+            if persisted.get("token") and not record.get("token"):
+                record["token"] = persisted.get("token")
+            record["poll_attempts"] = max(int(record.get("poll_attempts") or 0), int(persisted.get("poll_attempts") or 0))
+            # The token is minted here, under the run lock, and persisted with
+            # the record: the worker's due claim and any later resume use this
+            # same record.
+            record["token"] = uuid.uuid4().hex
+            get_processing_task_service().record_waiting_retry(task["id"], record)
+            task["waiting_retry"] = record
+            waiting_delivered["record"] = record
+            waiting["token"] = record["token"]
+
     def on_stage_change(stage, attempt):
         task_stage, message = _TASK_STAGE_DETAILS.get(stage, ("preparing", "正在准备处理"))
         report(task_stage, {"percent": None, "message": message, "detail": ""}, run_id=attempt.get("run_id"))
+
+    def clear_waiting_retry_record():
+        # The transcription checkpoint is persisted: the remote task has been
+        # consumed and its result is on disk. The residual waiting record (a
+        # claimed deferred recovery or this round's poll budget) must not park
+        # the task on that remote task again; the run continues from the local
+        # checkpoint. An exit before this hook runs is covered by the
+        # recovery-point check of the resumed attempt. Only a record that
+        # actually parked the task on a deferred remote wait (it carries the
+        # minted token; a bare poll-budget record does not) ends the remote
+        # wait, so the run keeps the evidence that it must recover from the
+        # local checkpoint from now on.
+        record = task.get("waiting_retry")
+        if not isinstance(record, dict):
+            return False
+        deferred_wait = bool(record.get("token"))
+        get_processing_task_service().clear_waiting_retry(task["id"])
+        task["waiting_retry"] = None
+        return deferred_wait
+
+    on_stage_change.on_waiting_retry_cleared = clear_waiting_retry_record
+
+    def pending_waiting_retry():
+        # Whether the task currently carries a deferred wait (a parked record
+        # with its token). The service persists the run's checkpoint commitment
+        # BEFORE ``clear_waiting_retry`` ends the wait, so an exit between the
+        # two writes still leaves the claimed waiting record in place and the
+        # restart resumes the same deferred recovery under the lecture lock
+        # instead of starting a fresh remote round.
+        record = task.get("waiting_retry")
+        return isinstance(record, dict) and bool(record.get("token"))
+
+    on_stage_change.on_waiting_retry_pending = pending_waiting_retry
+
+    def on_deferred_retry(exc):
+        # HTTP 412 on the result query of the already persisted Bcut task:
+        # decide whether this Look task waits (10/20/30s, max 3 retries) or
+        # fails. Only the original remote task is resumed, never re-uploaded.
+        run_id = (task.get("run_id") or None)
+        waiting = _defer_access_restricted(task, exc, run_id=run_id)
+        if waiting:
+            task["run_id"] = waiting.get("run_id") or task.get("run_id")
+            record = task.get("waiting_retry") if isinstance(task.get("waiting_retry"), dict) else {}
+            merged = {**waiting, **{
+                "deadline_at": waiting.get("deadline_at", record.get("deadline_at")),
+                "poll_attempts": max(int(waiting.get("poll_attempts") or 0), int(record.get("poll_attempts") or 0)),
+            }}
+            if record.get("token") and not merged.get("token"):
+                # Keep the token already persisted under the run lock so the
+                # worker's park and the later due claim use the same record.
+                merged["token"] = record["token"]
+            task["waiting_retry"] = merged
+        return waiting
+
+    on_stage_change.on_waiting_retry_delivered = deliver_waiting_retry
+
+    waiting = task.get("waiting_retry") if isinstance(task.get("waiting_retry"), dict) else {}
+
+    def claim_holds(current, run_id):
+        bound_source = current.get("source") if isinstance(current.get("source"), dict) else {}
+        return (bool(run_id) and current.get("status") == "running"
+                and current.get("owner_user_id") == str(user_id)
+                and all(str(bound_source.get(key) or "") == str(source.get(key) or "")
+                        for key in ("account_id", "course_id", "lecture_id"))
+                and current.get("operation") == task.get("operation")
+                and current.get("run_id") == run_id
+                and bool(task.get("claim_token"))
+                and current.get("claim_token") == task["claim_token"])
+
+    def _may_resume_waiting_task(run_id):
+        current = get_processing_task_service().get(task["id"]) or {}
+        record = current.get("waiting_retry") if isinstance(current.get("waiting_retry"), dict) else {}
+        return (claim_holds(current, run_id)
+                and all(record.get(key) == waiting.get(key)
+                        for key in ("token", "run_id", "operation", "remote_task_id")))
+
+    def _may_continue_claimed_task(run_id):
+        return claim_holds(get_processing_task_service().get(task["id"]) or {}, run_id)
+
+    def resume_wait_budget():
+        # The 412 deferred recovery must not grant a fresh 30 minute poll
+        # budget on every resume: the remaining time to the original absolute
+        # deadline is inherited from the task's waiting record.
+        import time as _time
+        deadline_at = waiting.get("deadline_at")
+        if not isinstance(deadline_at, (int, float)) or isinstance(deadline_at, bool):
+            return None
+        return max(0.0, float(deadline_at) - _time.time())
+
+    def resume_poll_budget():
+        # Full persisted poll budget (deadline + attempts already spent +
+        # original polling start) for the resumed run; None on the first attempt
+        # of a task. A task-center retry of a claimed task that was interrupted
+        # by a process exit also resumes the original round: the deadline and
+        # the queries already spent must not restart.
+        from utils.config import BCUT_ASR_MAX_WAIT_SECONDS
+        if not isinstance(waiting.get("deadline_at"), (int, float)) or isinstance(waiting.get("deadline_at"), bool):
+            return None
+        budget = {
+            "deadline_at": float(waiting["deadline_at"]),
+            "poll_attempts": int(waiting.get("poll_attempts") or 0),
+            "max_wait_seconds": float(BCUT_ASR_MAX_WAIT_SECONDS or 0),
+        }
+        started = waiting.get("poll_started_at")
+        if isinstance(started, (int, float)) and not isinstance(started, bool):
+            budget["poll_started_at"] = float(started)
+        return budget
+
+    def on_poll_state(state):
+        # Persist the latest poll budget (original deadline and queries already
+        # spent) on the running task record, not only in memory: an ordinary
+        # pending response or a transient network error followed by a process
+        # exit must not lose the consumed queries or restart the deadline in
+        # the same automatic-recovery round.
+        if not isinstance(state, dict):
+            return
+        try:
+            get_processing_task_service().record_poll_state(task["id"], state)
+        except (OSError, ValueError, TypeError):
+            logger.warning("Unable to persist poll state for task %s", task.get("id"))
+        record = task.get("waiting_retry") if isinstance(task.get("waiting_retry"), dict) else {}
+        task["waiting_retry"] = {**record, **{
+            "deadline_at": state.get("deadline_at", record.get("deadline_at")),
+            "poll_attempts": max(int(state.get("poll_attempts") or 0), int(record.get("poll_attempts") or 0)),
+            "poll_limit": state.get("poll_limit", record.get("poll_limit")),
+            "poll_started_at": state.get("poll_started_at", record.get("poll_started_at")),
+        }}
 
     try:
         if task.get("operation") in {"process", "reprocess"}:
@@ -790,6 +1212,11 @@ def process_processing_task(task, report):
                 get_tongji_account_service(), user_id, source["account_id"], source["course_id"], source["lecture_id"],
                 operation=task.get("operation", "process"), retry_run_id=task.get("run_id"), on_stage_change=on_stage_change, on_metadata=on_metadata, username=username,
                 restore_deleted_token_override=task.get("regenerate_restore_token") if task.get("operation") == "regenerate" else None,
+                on_deferred_retry=on_deferred_retry, max_wait_seconds=resume_wait_budget(),
+                poll_budget=resume_poll_budget(), on_poll_state=on_poll_state,
+                waiting_state=task.get("waiting_retry") if isinstance(task.get("waiting_retry"), dict) else None,
+                allow_waiting_resume=_may_resume_waiting_task,
+                verify_task_claim=_may_continue_claimed_task, task_retry="last_retry_accepted" in task,
             )
         cache_lecture_result(user_id, source["account_id"], source["course_id"], source["lecture_id"], result)
     except (RuntimeError, OSError, ValueError) as exc:
@@ -875,7 +1302,7 @@ def regeneration_preflight(user_id, account_id, course_id, lecture_id, *, requir
     if retry_run_id and latest.get("run_id") != retry_run_id:
         raise ValueError("任务对应的处理批次已变化，请检查当前课次")
     active_tasks = [task for task in get_processing_task_service().list_owned(user_id)
-                    if task.get("source") == source and task.get("status") in {"queued", "running"}
+                    if task.get("source") == source and task.get("status") in {"queued", "running", "waiting_retry"}
                     and task.get("id") != task_id]
     if active_tasks or _lecture_processing.is_processing(identity):
         from services.lecture_processing_admission import LectureAdmissionError

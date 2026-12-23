@@ -115,7 +115,7 @@ npm run build
 构建产物：
 
 - `build/backend/`：PyInstaller 后端及同济认证浏览器，安装时复制到 `resources\backend`。
-- `dist/智能语音笔记系统 Setup <版本>.exe`：Windows NSIS 安装包，可选择安装目录。
+- `dist/LectureMate-Setup-<版本>-Chromium.exe`：Windows NSIS 安装包，可选择安装目录。Windows 已安装应用和快捷方式显示为 `LectureMate`。
 - `dist/win-unpacked/`：免安装目录，用于对照排查资源缺失。
 
 安装、启动与退出：
@@ -132,7 +132,7 @@ npm run build
 | 笔记、任务、账号与 Look 缓存 | `%APPDATA%\VoiceNoteApp\data\` |
 | 上传、生成与导出产物 | `%APPDATA%\VoiceNoteApp\uploads`、`outputs`、`exports` |
 | 课堂处理诊断 | `%APPDATA%\VoiceNoteApp\logs\lecture-processing.log` |
-| 桌面端与后端启动日志 | Electron userData 的 `logs\backend.log`（默认 `%APPDATA%\智能语音笔记系统\logs`） |
+| 桌面端与后端启动日志 | Electron userData 的 `logs\backend.log`（默认 `%APPDATA%\voice-note-app\logs`） |
 
 在「模型设置」中保存的 API Key 和同济账户密码使用系统凭据库。源码模式默认以仓库目录为数据根，安装版使用上表中的用户目录。
 

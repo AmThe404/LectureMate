@@ -8,6 +8,7 @@ from services.lecture_manifest_service import (
     create_attempt,
     promote_staging_generation,
     read_manifest,
+    update_attempt,
     write_manifest,
 )
 
@@ -71,6 +72,75 @@ class LectureManifestServiceTests(unittest.TestCase):
             create_attempt(root, IDENTITY)
             with self.assertRaises(ManifestValidationError):
                 read_manifest(root, {**IDENTITY, "account_id": "other"})
+
+
+    def test_ordinary_process_reuses_failed_attempt_with_pending_recovery(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            first = create_attempt(root, IDENTITY)
+            update_attempt(root, IDENTITY, first, status="failed", stage="asr",
+                           recovery={"schema_version": 1, "identity": IDENTITY, "submission": "unknown"})
+            reused = create_attempt(root, IDENTITY)
+            fresh = create_attempt(root, IDENTITY, operation="reprocess")
+            self.assertEqual(reused["run_id"], first["run_id"])
+            self.assertEqual(reused["status"], "failed")
+            self.assertNotEqual(fresh["run_id"], first["run_id"])
+
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace) / "lecture"
+            attempt = create_attempt(root, IDENTITY)
+            update_attempt(root, IDENTITY, attempt, status="failed", stage="asr")
+            replacement = create_attempt(root, IDENTITY)
+            self.assertNotEqual(replacement["run_id"], attempt["run_id"])
+
+    def test_ordinary_process_reuses_failed_reprocess_run_with_pending_recovery(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            reprocess = create_attempt(root, IDENTITY, operation="reprocess")
+            update_attempt(root, IDENTITY, reprocess, status="failed", stage="asr",
+                           recovery={"schema_version": 1, "identity": IDENTITY, "run_id": reprocess["run_id"],
+                                     "submission": "unknown"})
+            reused = create_attempt(root, IDENTITY)
+            retried = create_attempt(root, IDENTITY, retry_run_id=reprocess["run_id"])
+            fresh = create_attempt(root, IDENTITY, operation="reprocess")
+            self.assertEqual((reused["run_id"], reused["operation"]), (reprocess["run_id"], "reprocess"))
+            self.assertEqual(retried["run_id"], reprocess["run_id"])
+            self.assertNotEqual(fresh["run_id"], reprocess["run_id"])
+
+    def test_ordinary_process_task_retry_continues_reprocess_run_after_partial(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            reprocess = create_attempt(root, IDENTITY, operation="reprocess")
+            update_attempt(root, IDENTITY, reprocess, status="partial", stage="notes")
+            retried = create_attempt(root, IDENTITY, operation="process", retry_run_id=reprocess["run_id"])
+            fresh = create_attempt(root, IDENTITY, operation="reprocess")
+            self.assertEqual((retried["run_id"], retried["operation"]),
+                             (reprocess["run_id"], "reprocess"))
+            self.assertNotEqual(fresh["run_id"], reprocess["run_id"])
+
+    def test_ordinary_process_reuses_interrupted_reprocess_submission(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            interrupted = create_attempt(root, IDENTITY, operation="reprocess")
+            update_attempt(root, IDENTITY, interrupted, status="interrupted", stage="asr",
+                           recovery={"schema_version": 1, "identity": IDENTITY, "run_id": interrupted["run_id"],
+                                     "submission": "submitting"})
+            reused = create_attempt(root, IDENTITY)
+            retried = create_attempt(root, IDENTITY, retry_run_id=interrupted["run_id"])
+            fresh = create_attempt(root, IDENTITY, operation="reprocess")
+            self.assertEqual((reused["run_id"], reused["operation"]), (interrupted["run_id"], "reprocess"))
+            self.assertEqual(retried["run_id"], interrupted["run_id"])
+            self.assertNotEqual(fresh["run_id"], interrupted["run_id"])
+
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            audio_only = create_attempt(root, IDENTITY, operation="reprocess")
+            update_attempt(root, IDENTITY, audio_only, status="interrupted", stage="asr",
+                           recovery={"schema_version": 1, "identity": IDENTITY, "run_id": audio_only["run_id"],
+                                     "audio": {"path": "temp/audio.mp3", "bytes": 1024}})
+            restarted = create_attempt(root, IDENTITY)
+            self.assertNotEqual(restarted["run_id"], audio_only["run_id"])
+            self.assertEqual(restarted["operation"], "process")
 
 
 if __name__ == "__main__":

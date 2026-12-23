@@ -125,8 +125,14 @@ class AgentLecturePipelineTests(unittest.TestCase):
                 self.assertTrue((output / 'notes.md').is_file())
                 self.assertEqual(json.loads((output / 'lecture_analysis.json').read_text(
                     encoding='utf-8'))['status'], 'success')
-                self.assertEqual(observed, ['replay', 'audio_asr', 'timeline', 'slides',
-                                            'notes_llm', 'overview_llm', 'notifications_llm'])
+                self.assertEqual(set(observed), {'replay', 'audio_asr', 'timeline', 'slides',
+                                                  'notes_llm', 'overview_llm', 'notifications_llm'})
+                self.assertEqual(observed.count('replay'), 1)
+                self.assertEqual(observed.count('audio_asr'), 1)
+                self.assertLess(observed.index('replay'), observed.index('audio_asr'))
+                self.assertLess(observed.index('audio_asr'), observed.index('timeline'))
+                self.assertLess(observed.index('timeline'), observed.index('notes_llm'))
+                self.assertLess(observed.index('notes_llm'), observed.index('overview_llm'))
                 self.assertNotIn('补交', saved[0]['content'])
                 data, provider = self.ask('这节课老师有说实验报告的补交时间吗？',
                                           'search_lecture_transcript', {**self.source, 'query': '补交'},

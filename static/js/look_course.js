@@ -20,6 +20,8 @@
   const courseTeacher = document.querySelector("#lookCourseTeacher");
   const state = document.querySelector("#lookLectureState");
   const lectures = document.querySelector("#lookLectures");
+  const unlistedNotes = document.querySelector("#lookUnlistedNotes");
+  const unlistedNoteLinks = document.querySelector("#lookUnlistedNoteLinks");
   const refreshButton = document.querySelector("#lookRefreshLectures");
   const reviewButton = document.querySelector("#lookReviewGenerate");
   const reviewSelectAll = document.querySelector("#lookReviewSelectAll");
@@ -40,15 +42,18 @@
   let reviewRequest = null;
   let reviewTask = null;
   let reviewRetrying = null;
-  const activeStatuses = new Set(["queued", "running"]);
+  // waiting_retry (deferred Bcut query) keeps the lecture busy and polled.
+  const activeStatuses = new Set(["queued", "running", "waiting_retry"]);
   let accountId = boundAccountId || null;
   let latestTasks = [];
   let tasksByLecture = {};
   let rowsByLecture = new Map();
   let resultsByLecture = {};
+  let countdownTimer = null;
   let loadInFlight = false;
   let reloadPending = false;
   let hasInitialSnapshot = false;
+  let hasVerifiedLectures = false;
   let loadGeneration = 0;
   const resultRequestGeneration = new Map();
 
@@ -125,12 +130,74 @@
     return mapped;
   }
 
+  // The wait text is its own node: entering, ticking and leaving waiting_retry
+  // repaint only this text, never the action area or its Note link.
+  function updateRowCountdown(row) {
+    const task = tasksByLecture[row._look.lecture.id];
+    const waitingText = LookLecturePresentation.waitingRetryText(task, Date.now() / 1000);
+    if (row._look.taskStatus.textContent !== waitingText) row._look.taskStatus.textContent = waitingText;
+    row._look.taskStatus.hidden = !waitingText;
+  }
+
+  // The Note link is rebuilt only when its target or meaning changes; a repaint
+  // keeps the mounted node so keyboard focus on it survives.
+  function syncViewAction(row, capabilities, noteId, primary, unavailableMessage) {
+    const { viewAction } = row._look;
+    const current = row._look.view;
+    const href = capabilities.can_view_note ? `/notes/${encodeURIComponent(noteId)}?from=course` : null;
+    const className = primary === "view" ? "button primary" : capabilities.can_view_note ? "button" : "button unavailable";
+    // Compare the raw attribute: browsers resolve a.href to an absolute URL, so
+    // comparing it to a relative path would rebuild (and drop focus from) the
+    // mounted link on every repaint.
+    const linked = Boolean(current?.getAttribute?.("href"));
+    row._look.viewMessage = unavailableMessage;
+    if (current && viewAction.children[0] === current && linked === Boolean(href) && (!href || current.getAttribute("href") === href)) {
+      if (current.className !== className) current.className = className;
+      return;
+    }
+    viewAction.replaceChildren();
+    const view = document.createElement(capabilities.can_view_note ? "a" : "button");
+    view.className = className;
+    view.textContent = "查看笔记";
+    // Kept inline so note_detail_navigation.test.js can pin the Note target.
+    if (capabilities.can_view_note) view.href = `/notes/${encodeURIComponent(noteId)}?from=course`;
+    else {
+      view.type = "button";
+      view.addEventListener("click", () => setState(row._look.viewMessage || "当前没有可查看的笔记。", "info"));
+    }
+    viewAction.append(view);
+    row._look.view = view;
+  }
+
+  // The operation buttons rebuild whenever the row state changes; the Note link
+  // keeps its node above when its target and meaning are unchanged.
+  function renderRowActions(row, result, capabilities, primary, busy) {
+    const { noteAction, regenerate, process } = row._look;
+    noteAction.replaceChildren();
+    const note = document.createElement("button");
+    note.type = "button";
+    note.className = primary === "restore" ? "button primary" : busy || !(result?.note_status === "active" ? capabilities.can_delete_note : capabilities.can_restore_note) ? "button unavailable" : "button";
+    note.textContent = result?.note_status === "active" ? "删除笔记" : "恢复笔记";
+    note.title = result?.note_status === "active" ? "保留课堂处理结果，仅删除当前笔记"
+      : result?.note_status === "missing" ? "从现有课程产物恢复笔记，不重新生成内容"
+      : "恢复删除前原笔记，不重新生成内容";
+    note.addEventListener("click", () => submitOperation(row, result?.note_status === "active" ? "delete" : "restore"));
+    noteAction.append(note);
+    regenerate.hidden = false;
+    regenerate.className = busy || !capabilities.can_regenerate ? "button unavailable" : "button";
+    process.textContent = result?.has_processing_history ? "重新处理" : "开始处理";
+    process.className = primary === "process" ? "button primary" : busy || !capabilities.can_reprocess ? "button unavailable" : "button";
+    row._look.operation = result?.has_processing_history ? "reprocess" : "process";
+    row._look.capabilities = capabilities;
+  }
+
   function updateRow(row) {
     if (row._look.search) {
       updateSearchRow(row);
       return;
     }
-    const { lecture, title, process, viewAction, noteAction, regenerate, replay, replayUnavailable, blocked, choice, sourceAccountId } = row._look;
+    updateRowCountdown(row);
+    const { lecture, title, process, noteAction, regenerate, replay, replayUnavailable, blocked, choice, sourceAccountId } = row._look;
     // The focused row tests evaluate this function without the page-level
     // helpers, so both fall back to the enrolled behavior they exercise.
     const searched = typeof isSearchedClass === "function" ? isSearchedClass() : false;
@@ -181,33 +248,13 @@
     if (blocked) {
       blocked.hidden = !(lecture.has_replay && searched && !gateOpen);
     }
-    viewAction.replaceChildren();
-    const view = document.createElement(capabilities.can_view_note ? "a" : "button");
-    view.className = primary === "view" ? "button primary" : capabilities.can_view_note ? "button" : "button unavailable";
-    view.textContent = "查看笔记";
-    if (capabilities.can_view_note) view.href = `/notes/${encodeURIComponent(noteId)}?from=course`;
-    else {
-      view.type = "button";
-      view.addEventListener("click", () => setState(result?.note_status === "deleted" ? "笔记已删除，请先恢复或重新生成。" : "当前没有可查看的笔记。", "info"));
-    }
-    viewAction.append(view);
-    row._look.view = view;
-    noteAction.replaceChildren();
-    const note = document.createElement("button");
-    note.type = "button";
-    note.className = primary === "restore" ? "button primary" : busy || !(result?.note_status === "active" ? capabilities.can_delete_note : capabilities.can_restore_note) ? "button unavailable" : "button";
-    note.textContent = result?.note_status === "active" ? "删除笔记" : "恢复笔记";
-    note.title = result?.note_status === "active" ? "保留课堂处理结果，仅删除当前笔记"
-      : result?.note_status === "missing" ? "从现有课程产物恢复笔记，不重新生成内容"
-      : "恢复删除前原笔记，不重新生成内容";
-    note.addEventListener("click", () => submitOperation(row, result?.note_status === "active" ? "delete" : "restore"));
-    noteAction.append(note);
-    regenerate.hidden = false;
-    regenerate.className = busy || !capabilities.can_regenerate ? "button unavailable" : "button";
-    process.textContent = result?.has_processing_history ? "重新处理" : "开始处理";
-    process.className = primary === "process" ? "button primary" : busy || !capabilities.can_reprocess ? "button unavailable" : "button";
-    row._look.operation = result?.has_processing_history ? "reprocess" : "process";
-    row._look.capabilities = capabilities;
+    // The Note link is rebuilt only when its target or meaning changes, so a
+    // state switch between running and waiting_retry keeps the same node (and
+    // keyboard focus); a newly arrived or changed Note is linked correctly.
+    syncViewAction(row, capabilities, noteId, primary,
+      result?.note_status === "deleted" ? "笔记已删除，请先恢复或重新生成。" : "当前没有可查看的笔记。");
+    row._look.actions = true;
+    renderRowActions(row, result, capabilities, primary, busy);
   }
 
   async function submitOperation(row, operation) {
@@ -323,19 +370,30 @@
     updateReviewControls();
   }
 
-  function setReviewTask(task) {
-    const previous = reviewTask;
-    reviewTask = task;
+  function reviewProgressText(task) {
     const showProgress = task && task.status !== "completed";
-    reviewTaskPanel.hidden = !showProgress;
-    reviewRetry.hidden = !["failed", "interrupted"].includes(task?.status);
-    const labels = { queued: "提纲任务已排队", running: "正在更新课程提纲", completed: "提纲任务已完成",
-      failed: "提纲任务失败", interrupted: "提纲任务已中断", cancelled: "提纲任务已取消" };
+    const labels = { queued: "提纲任务已排队", running: "正在更新课程提纲", waiting_retry: "等待转写服务恢复",
+      completed: "提纲任务已完成", failed: "提纲任务失败", interrupted: "提纲任务已中断", cancelled: "提纲任务已取消" };
     const phases = { extracting_review: "提取课次要点", synthesizing_review: "归纳整门课" };
     const phase = phases[task?.stage];
     const status = task?.status === "running" && phase ? "" : labels[task?.status];
-    reviewProgress.textContent = showProgress
-      ? [status, phase, task.progress?.detail, task.error?.message].filter(Boolean).join(" · ") : "";
+    const countdown = task?.status === "waiting_retry"
+      ? [LookLecturePresentation.retryAttempt(task.waiting_retry), LookLecturePresentation.retryCountdown(task.waiting_retry, Date.now() / 1000)].filter(Boolean).join(" · ") : "";
+    return showProgress
+      ? [status, countdown, phase, task.progress?.detail, task.error?.message].filter(Boolean).join(" · ") : "";
+  }
+
+  function updateReviewProgressCountdown(task) {
+    const text = reviewProgressText(task);
+    if (reviewProgress.textContent !== text) reviewProgress.textContent = text;
+  }
+
+  function setReviewTask(task) {
+    const previous = reviewTask;
+    reviewTask = task;
+    reviewTaskPanel.hidden = !(task && task.status !== "completed");
+    reviewRetry.hidden = !["failed", "interrupted"].includes(task?.status);
+    updateReviewProgressCountdown(task);
     updateReviewControls();
     if (task && (task.id !== previous?.id || task.status !== previous.status
         || task.progress?.detail !== previous.progress?.detail)) {
@@ -583,6 +641,10 @@
     const title = document.createElement("h3");
     title.textContent = LookLecturePresentation.formatLectureTitle(lecture);
     details.append(title);
+    const taskStatus = document.createElement("p");
+    taskStatus.className = "muted look-lecture-task";
+    taskStatus.hidden = true;
+    details.append(taskStatus);
     const choice = document.createElement("label");
     choice.className = "look-review-choice";
     const reviewCheckbox = document.createElement("input");
@@ -625,7 +687,7 @@
     regenerate.addEventListener("click", () => submitOperation(row, "regenerate"));
     actions.append(replay, replayUnavailable, viewAction, noteAction, regenerate, process, blocked);
     row.append(details, actions);
-    row._look = { lecture, title, reviewCheckbox, reviewLabel, process, regenerate, replay, replayUnavailable, blocked, choice, sourceAccountId, viewAction, noteAction, pending: false, signature: null };
+    row._look = { lecture, title, taskStatus, reviewCheckbox, reviewLabel, process, regenerate, replay, replayUnavailable, blocked, choice, sourceAccountId, viewAction, noteAction, pending: false, signature: null };
     updateRow(row);
     return row;
   }
@@ -649,6 +711,31 @@
     await window.TaskCenter.refresh();
   }
 
+  // Local ticking only repaints the waiting_retry countdown; task polling stays
+  // owned by task_center.js.
+  function hasWaitingRetry() {
+    return Object.values(tasksByLecture).some((task) => task?.status === "waiting_retry")
+      || reviewTask?.status === "waiting_retry";
+  }
+
+  function syncCountdown() {
+    const waiting = hasWaitingRetry();
+    if (waiting && !countdownTimer) countdownTimer = window.setInterval(tickCountdown, 1000);
+    else if (!waiting && countdownTimer) {
+      window.clearInterval(countdownTimer);
+      countdownTimer = null;
+    }
+  }
+
+  function tickCountdown() {
+    if (!hasWaitingRetry()) {
+      syncCountdown();
+      return;
+    }
+    rowsByLecture.forEach((row) => updateRowCountdown(row));
+    if (reviewTask?.status === "waiting_retry") updateReviewProgressCountdown(reviewTask);
+  }
+
   function updateTasks(tasks) {
     latestTasks = tasks;
     syncReviewTask(tasks);
@@ -658,6 +745,7 @@
       updateRow(row);
       if (activeStatuses.has(previous[lectureId]?.status) && !activeStatuses.has(tasksByLecture[lectureId]?.status)) refreshLectureResult(lectureId);
     });
+    syncCountdown();
   }
 
   function renderLectures(items, sourceAccountId) {
@@ -696,6 +784,24 @@
     const teacher = course.teacher ? `授课教师：${course.teacher}` : "";
     if (courseName.textContent !== name) courseName.textContent = name;
     if (courseTeacher.textContent !== teacher) courseTeacher.textContent = teacher;
+  }
+
+  function renderUnlistedNotes() {
+    if (!unlistedNotes || !unlistedNoteLinks) return;
+    const items = [];
+    if (hasVerifiedLectures) {
+      for (const [lectureId, result] of Object.entries(resultsByLecture)) {
+        if (rowsByLecture.has(lectureId) || result?.note_status !== "active" || !result.note_id) continue;
+        const link = document.createElement("a");
+        link.textContent = result.note_title || `课次 ${lectureId} 的笔记`;
+        link.href = `/notes/${encodeURIComponent(result.note_id)}?from=course`;
+        const item = document.createElement("li");
+        item.append(link);
+        items.push(item);
+      }
+    }
+    unlistedNoteLinks.replaceChildren(...items);
+    unlistedNotes.hidden = items.length === 0;
   }
 
   function updateSearchCourseMetadata(course) {
@@ -761,6 +867,8 @@
     latestTasks = [];
     rowsByLecture.clear();
     lectures.replaceChildren();
+    hasVerifiedLectures = false;
+    renderUnlistedNotes();
     resetReviewState();
   }
 
@@ -788,6 +896,7 @@
         if (accountId && data.account_id && data.account_id !== accountId) return;
         resultsByLecture = data.results || {};
         rowsByLecture.forEach((row) => updateRow(row));
+        renderUnlistedNotes();
       }, reportFailure);
     if (!accountId && !boundAccountId) {
       request("/api/look/active-account").then((data) => {
@@ -815,6 +924,8 @@
         ? lectureData.source : "unknown";
       updateCourseMetadataFromPayload(lectureData.course, courseSource);
       renderLectures(items, lectureData.account_id || accountId);
+      hasVerifiedLectures = reviewAllowed();
+      renderUnlistedNotes();
       if (courseSource === "unverified" || courseSource === "unknown") {
         hideReviewControls();
       } else {

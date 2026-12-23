@@ -33,7 +33,7 @@
 | --- | --- | --- | --- |
 | 注册、登录、退出、读取本人信息 | 已实现；本地用户与 Flask session，无角色管理界面 | `routes/auth_routes.py`、`services/auth_service.py` | AUTH-01、AUTH-02 |
 | 页面及 API 访问控制 | 已实现；未登录页面跳转，受保护 API 返回 401；资源按用户校验 | `routes/pages.py`、`services/auth_service.py`、`services/artifact_service.py` | AUTH-02、AUTH-03 |
-| 同济账号绑定、设当前账号、重新认证、解绑 | 已实现；账号元数据存 JSON，密码通过 keyring 保存；依赖 IAM/Look | `routes/look_routes.py`、`services/tongji_account_service.py`、`static/js/tongji_accounts.js` | CFG-01、CFG-02 |
+| 同济账号绑定、设当前账号、重新认证、解绑 | 解绑后从账号管理移除并停止该账号的课程访问。用同一 LectureMate 用户重新绑定同一同济账号，认证成功后即可从原课程查看已有笔记 | `routes/look_routes.py`、`services/tongji_account_service.py`、`static/js/tongji_accounts.js` | CFG-01、CFG-02 |
 | LLM 设置、连接测试及函数调用测试 | 页面提供 DeepSeek、Qwen、Tongji 和 Custom。可按当前地址和 Key 获取模型并选择，也可手动填写模型 ID。用户配置读取失败时会报错 | `routes/llm_settings_routes.py`、`services/llm_settings_service.py`、`static/js/settings_llm.js` | CFG-03 至 CFG-06 |
 | Web 启动、健康检查 | 已实现；仅单后端进程共享一个数据根；默认绑定 loopback | `app.py`、`run_backend.py`、`services/process_guard.py` | OPS-01 |
 | Electron 桌面壳与 Windows 打包 | 已实现；复用 Flask 页面，依赖预构建后端和 FFmpeg。2026-12-09 以开发态 Electron 验证 Look 捕获与受控保存，未打包安装包或复验安装包 | `desktop/main.js`、`desktop/package.json`、`scripts/build_backend.ps1` | OPS-02 |
@@ -70,6 +70,7 @@
 | 浏览当前账号课程、学期筛选、保存学期、手动刷新 | 已实现；来自授权 Look 资源，不是任意课程 CRUD | `routes/look_routes.py`、`services/look_cache_service.py`、`static/js/look.js` | LOOK-01 |
 | 查找选课外的课程（搜索课程 → 浏览课次 → 观看回放） | 搜索、课次浏览和应用内回放均已实现。在同济 Look 页输入课程名，可在当前页按教师筛选并翻页查看结果；每次搜索必须选定一个学期，学期下拉不提供「全部学期」，进入页面时默认选中当前账号可用的最新学期。每个教学班单独一条结果，同一老师同一课程的不同学期或不同教学班都不会合并；结果标题显示教学班总数，每条显示课程名、老师、教学班稳定标识（`course_id`）和班名（如有）。「查看课次」直接打开带本次搜索账号的 `/look/courses/<course_id>?account=<account_id>`；正常流程不再提供进入分组页的主按钮。旧 `/look/search/groups/<group_key>` 地址仅保留兼容，不再由搜索结果生成。本次运行期间保留最近一次搜索的条件、页码、结果和滚动位置，从课次页返回或刷新 `/look` 时先确认当前 Look 账号再恢复且不重新请求 Look；切换账号或后端重启后不恢复，删空课程名会清空结果、快照和地址参数，保留教师输入 | `templates/look.html`、`templates/look_search_group.html`、`static/js/look.js`、`static/js/look_search_group.js`、`services/look_group_snapshot_service.py`、`routes/look_routes.py` | LOOK-09 |
 | 在应用内观看选课外教学班的回放 | 已实现并默认开启；`LOOK_SEARCH_REPLAY_ENABLED=false` 可关闭，分组目录和单个教学班搜索目录都遵守同一开关（关闭时只显示回放状态和官网提示）。点击「观看回放」后解析媒体地址；2026-12-09 起暂时移除 403 选听设计，不再读取 `study-auth` 或返回 `LOOK_ENROLL_REQUIRED` 选听响应，受限课次不再显示「需要申请选听」，而是按媒体解析结果播放或提示暂无可用回放。复用课堂播放器播放 HTTPS MP4，可播放、暂停和拖动；后端结合 URL 路径和响应类型区分 MP4 与 HLS，HLS 提示格式限制并保留 Look 官方入口。搜索来源的回放页不显示该课次的字幕、课件和课堂通知。该权限分支待重新设计 | `templates/look_replay.html`、`static/js/look_replay.js`、`static/js/look_course.js`、`routes/look_routes.py`、`services/look_service.py`、`utils/config.py` | LOOK-09 |
+| 查看 Look 已不再列出的课次笔记 | 教学班页面的「未列出的课次笔记」可打开当前账号在该班已发布的笔记 | `templates/look_course.html`、`static/js/look_course.js`、`routes/look_routes.py` | LOOK-09 |
 | 从选课外教学班回到课次、处理并找回成果 | 已实现。每条搜索结果直接进入对应的 `/look/courses/<course_id>`；课次页与「我的课程」共用同一课次列表和五个操作位（观看回放、查看笔记、删除/恢复笔记、重新生成笔记、开始/重新处理）。服务端先按当前账号的实时课程列表判断是否已选，未选时用 Look 搜索目录读取同一教学班；观看回放遵守 `LOOK_SEARCH_REPLAY_ENABLED`，课外处理使用独立的 `LOOK_SEARCH_PROCESSING_ENABLED`（默认开启，可关闭以禁止课外处理），关闭时网页、重试、回放转 WAV 和后台执行都会拒绝课外处理，但查看、恢复和重新生成已有笔记仍可用。课程提纲可基于该账号已有的课堂笔记生成，不要求重新获取回放；课程列表不可读时仍拒绝确认来源。课程列表页的搜索结果行可关注或取消关注，`/look` 的「关注课程」区只列当前账号的关注；关注只保存导航元数据，不授予权限，取消关注不删除笔记。已发布课堂笔记统一在「我的笔记 → 课堂笔记」，按账号与教学班 ID 分组，同名不同班不合并；从笔记回到教学班时地址带原 Look 账号，账号不属于当前用户时拒绝打开 | `templates/look_course.html`、`templates/look.html`、`templates/notes.html`、`static/js/look_course.js`、`static/js/look.js`、`static/js/main.js`、`routes/look_routes.py`、`services/look_follow_service.py`、`services/lecture_processing_admission.py`、`services/course_review_service.py` | LOOK-09 |
 | 识别和保存已获许可的 Look 录像（桌面端） | 已实现。主窗口打开的 Look HTTPS 页面进入独立可观察窗口；正式回放开始后按 MP4 后缀、响应类型和 `206` 范围识别并归并同一媒体，窗口标题显示时长与响应次数。通过「Look → 保存已获许可的 MP4…」选择位置；Chromium 下载中断时同一会话完整 GET 回退。完成后可打开文件 | `desktop/look_window.js`、`desktop/look_download.js`、`desktop/look-extension/media.js` | LOOK-10 |
 | 识别和保存已获许可的 Look 录像（网页版） | 在 Edge 加载 LectureMate Look 助手。播放 Look 正式回放后，课程页和 Look 回放页都可查看 MP4 并进入保存页，完成后可打开文件 | `templates/look.html`、`desktop/look-extension/` | LOOK-11 |
@@ -97,7 +98,7 @@
 | 普通笔记删除及文件回收 | 已实现；考虑共享引用，文件清理失败有删除意图恢复机制 | `services/note_service.py:delete_manual_note` / `recover_manual_note_deletions` | NOTE-06 |
 | 文件夹增删改与普通笔记分类 | 已实现。页面支持管理文件夹和自动分类，自动分类只处理未分类普通笔记 | `routes/folder_routes.py`、`routes/note_routes.py`、`services/auto_classify_service.py` | NOTE-08 |
 | 普通笔记 TXT / PDF / DOCX 导出 | 已实现；新建未保存可导出 TXT；PDF/DOCX 基于已保存 Note，不包含未保存草稿 | `services/export_service.py`、`static/js/main.js:exportNoteFile` | NOTE-09 |
-| 课程详情、Markdown/数学、音频/幻灯片、ZIP；转写按需 API | 已实现；详情页无原始转写展开入口，转写经 API 读取；ZIP 根据实际产物打包，按钮测试不等于内容验证 | `static/js/note_detail.js`、`static/js/markdown_math.js`、`routes/note_routes.py` | NOTE-10、NOTE-11 |
+| 课程详情、Markdown/数学、音频/幻灯片、ZIP；转写按需 API | 已实现。课堂笔记正文按原样显示单个 `~`，删除线使用 `~~文字~~`。详情页无原始转写展开入口，可通过 API 读取转写。ZIP 根据实际产物打包，按钮测试仅验证下载入口 | `static/js/note_detail.js`、`static/js/markdown_math.js`、`routes/note_routes.py` | NOTE-10、NOTE-11 |
 | 课件截图放大预览 | 已实现。课堂笔记详情支持等比适屏、缩放、拖拽和键盘翻页 | `templates/note_detail.html`、`static/js/note_detail.js` | [NOTE-13](03_TEST_CASES.md#note-13-课件截图放大预览) |
 | 重点标记、黄色高亮、关键句管理 | 已下线；旧标注字段已从 Note 模型、API 和写入流程移除，历史记录读取时忽略，编辑/改写/恢复等正常更新不再保留；不渲染、不导出 | `services/note_service.py`、`services/voice_agent_service.py` | NOTE-12 |
 
@@ -115,7 +116,7 @@
 | 全局查看任务、阶段、错误、完成笔记入口 | 已实现；汇总课程任务和助手音频任务，进度可无百分比 | `routes/task_routes.py`、`services/processing_task_service.py`、`services/agent_audio_service.py` | TASK-01 |
 | 失败/中断重试、去重、重启中断识别 | 已实现；课程任务使用同一任务记录重入队；检查账号、manifest 和资源 | `services/processing_task_service.py`、`services/processing_task_runtime.py` | TASK-02、TASK-03 |
 | 移除终态记录、批量清空安全终态 | 已实现；不删除笔记或产物；课程批量清空 completed/cancelled，保留 failed/interrupted 供重试 | `routes/task_routes.py`、`static/js/task_center.js` | TASK-04 |
-| 活跃任务页面轮询 | 已实现；约 2 秒，隐藏页面暂停，鉴权失败停止；课次页复用任务更新事件 | `static/js/task_center.js`、`static/js/look_course.js` | TASK-05 |
+| 活跃任务页面轮询 | 已实现；约 2 秒，隐藏页面暂停，鉴权失败停止；课次页复用任务更新事件。`waiting_retry`（412 延迟恢复）视为活跃态：继续轮询并显示倒计时与下一次自动重试序号，不提供重复重试入口 | `static/js/task_center.js`、`static/js/look_course.js`、`static/js/look_lecture_presentation.js` | TASK-05 |
 | 用户主动取消正在处理的重型任务 | 未实现；状态集合虽含 cancelled，API 无运行中取消接口 | `routes/task_routes.py` | TASK-04 |
 
 ## 7. 学习助手（Voice Agent）

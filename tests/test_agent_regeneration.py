@@ -37,7 +37,8 @@ class RegenerateActionTests(unittest.TestCase):
         self.generation = self.output / "generations" / attempt["run_id"]
         (self.generation / "slides").mkdir(parents=True)
         files = {"notes.md": "generated text", "transcript.txt": "transcription", "transcript.srt": "srt",
-                 "transcript.json": json.dumps({**self.identity, "notes_status": "success"}),
+                 "transcript.json": json.dumps(self.identity),
+                 "notes_status.json": json.dumps({"notes_status": "success"}),
                  "timeline.txt": "timeline", "slides/status.json": '{"status":"skipped_no_slides","count":0}',
                  "slides/index.json": '{"items":[]}', "lecture_analysis.json": '{"status":"success"}'}
         for name, content in files.items():

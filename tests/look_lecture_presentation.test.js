@@ -80,3 +80,17 @@ test("note presence is independent of processing completion", () => {
 test("unknown status is not displayed as an internal enum", () => {
   assert.equal(presentation.statusText({ processing_status: "transcribing", note_status: "active" }), "已生成笔记");
 });
+
+test("a deferred Bcut task shows the wait countdown and the next automatic attempt", () => {
+  const task = { status: "waiting_retry", progress: { detail: "进度已保存，无需重新上传音频" },
+    waiting_retry: { next_at: 1_800_000_020, retry_count: 2, retry_limit: 3 } };
+  assert.equal(presentation.waitingRetryText(task, 1_800_000_000), "进度已保存，无需重新上传音频 · 第 2/3 次 · 20 秒后自动重试");
+  assert.equal(presentation.waitingRetryText(task, 1_800_000_025), "进度已保存，无需重新上传音频 · 第 2/3 次 · 0 秒后自动重试");
+  assert.equal(presentation.waitingRetryText({ ...task, status: "running" }, 1_800_000_000), "");
+  assert.equal(presentation.waitingRetryText({ status: "waiting_retry", waiting_retry: { next_at: 1_800_000_000 } }, 1_800_000_000), "等待转写服务恢复 · 0 秒后自动重试");
+  assert.equal(presentation.waitingRetryText({ status: "waiting_retry", waiting_retry: {} }, 1_800_000_000), "等待转写服务恢复 · 0 秒后自动重试");
+  assert.equal(presentation.waitingRetryText({ status: "waiting_retry" }, 1_800_000_000), "");
+  assert.equal(presentation.retryAttempt({ retry_count: 4, retry_limit: 3 }), "");
+  assert.equal(presentation.retryAttempt({ retry_count: 3, retry_limit: 3 }), "第 3/3 次");
+  assert.equal(presentation.statusText({ note_status: "active", note_id: "old" }, task), "已生成笔记");
+});

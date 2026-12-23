@@ -107,6 +107,10 @@
       const annotated = [];
       const parser = new window.marked.Marked({
         tokenizer: {
+          del(source) {
+            if (options.literalSingleTilde && !source.startsWith("~~")) return;
+            return false;
+          },
           lheading(source) {
             const heading = this.rules.block.lheading.exec(source);
             if (!heading) return;

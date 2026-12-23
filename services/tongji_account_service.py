@@ -13,6 +13,7 @@ from utils.time import now_text
 
 
 logger = logging.getLogger(__name__)
+UNBOUND = "unbound"
 
 
 class TongjiAccountError(RuntimeError):
@@ -123,6 +124,18 @@ class TongjiAccountService:
         ), None)
 
     @staticmethod
+    def _bound_accounts(accounts, owner_user_id):
+        return [item for item in accounts
+                if item.get("owner_user_id") == str(owner_user_id) and item.get("auth_status") != UNBOUND]
+
+    def _require_bound_account(self, accounts, owner_user_id, account_id):
+        account = next((item for item in self._bound_accounts(accounts, owner_user_id)
+                        if item.get("id") == account_id), None)
+        if account is None:
+            raise AccountNotFoundError()
+        return account
+
+    @staticmethod
     def _public(account):
         return {
             key: account.get(key)
@@ -162,6 +175,7 @@ class TongjiAccountService:
                 canonical = max(
                     duplicates,
                     key=lambda account: (
+                        account.get("auth_status") != UNBOUND,
                         bool(account.get("is_default")),
                         self._credential_available(account),
                         account.get("auth_status") == "valid",
@@ -171,7 +185,9 @@ class TongjiAccountService:
                     ),
                 )
                 canonical = dict(canonical)
-                canonical["is_default"] = any(account.get("is_default") for account in duplicates)
+                canonical["is_default"] = any(
+                    account.get("is_default") and account.get("auth_status") != UNBOUND for account in duplicates
+                )
                 canonical_by_identity[identity] = canonical
                 removed += len(duplicates) - 1
 
@@ -192,15 +208,12 @@ class TongjiAccountService:
 
     def list_accounts(self, owner_user_id):
         with self._lock:
-            accounts = [item for item in self._read() if item.get("owner_user_id") == str(owner_user_id)]
+            accounts = self._bound_accounts(self._read(), owner_user_id)
         return [self._public(item) for item in sorted(accounts, key=lambda item: (not item.get("is_default"), item.get("created_at", "")))]
 
     def get_owned_account(self, owner_user_id, account_id):
         with self._lock:
-            account = next((item for item in self._read() if item.get("id") == account_id and item.get("owner_user_id") == str(owner_user_id)), None)
-        if not account:
-            raise AccountNotFoundError()
-        return account
+            return self._require_bound_account(self._read(), owner_user_id, account_id)
 
     def get_active_account(self, owner_user_id):
         accounts = self.list_accounts(owner_user_id)
@@ -214,9 +227,7 @@ class TongjiAccountService:
     def _set_status(self, owner_user_id, account_id, status, logged_in=False):
         with self._lock:
             accounts = self._read()
-            account = next((item for item in accounts if item.get("id") == account_id and item.get("owner_user_id") == str(owner_user_id)), None)
-            if not account:
-                raise AccountNotFoundError()
+            account = self._require_bound_account(accounts, owner_user_id, account_id)
             account["auth_status"] = status
             account["updated_at"] = now_text()
             if logged_in:
@@ -231,12 +242,13 @@ class TongjiAccountService:
         with self._lock:
             accounts = self._read()
             existing = self._find_account(accounts, owner_user_id, username)
+            was_bound = existing is not None and existing.get("auth_status") != UNBOUND
             account_id = existing["id"] if existing else f"tongji_{uuid.uuid4().hex}"
             service = self.look_service_factory(owner_user_id, account_id)
             try:
                 service.login(username=username, password=password)
             except LookAuthError as exc:
-                if not existing:
+                if not was_bound:
                     clear_look_service(owner_user_id, account_id)
                 if isinstance(exc, LookBrowserUnavailableError):
                     raise BrowserUnavailableError() from exc
@@ -251,13 +263,15 @@ class TongjiAccountService:
                 raise
 
             timestamp = now_text()
+            default = not any(item.get("is_default") for item in self._bound_accounts(accounts, owner_user_id))
             if existing:
+                if not was_bound:
+                    existing["is_default"] = default
                 existing.update({
                     "username": username, "auth_status": "valid", "last_login_at": timestamp, "updated_at": timestamp,
                 })
                 account = existing
             else:
-                default = not any(item.get("owner_user_id") == owner_user_id and item.get("is_default") for item in accounts)
                 account = {
                     "id": account_id, "owner_user_id": owner_user_id, "username": username, "display_name": None,
                     "credential_key": credential_key, "auth_status": "valid", "last_login_at": timestamp,
@@ -323,47 +337,50 @@ class TongjiAccountService:
         return self.call(owner_user_id, account_id, lambda service: service.get_courses())
 
     def reauthenticate(self, owner_user_id, account_id, password):
-        account = self.get_owned_account(owner_user_id, account_id)
-        password = str(password or "")
-        if not password or len(password) > 256:
-            raise TongjiAccountError()
-        service = self.look_service_factory(str(owner_user_id), account_id)
-        try:
-            service.login(username=account["username"], password=password)
-        except LookBrowserUnavailableError as exc:
-            raise BrowserUnavailableError() from exc
-        except LookAuthError as exc:
-            self._set_status(owner_user_id, account_id, "reauth_required")
-            raise ReauthRequiredError() from exc
-        self.credential_store.set(account["credential_key"], password)
-        return self._public(self._set_status(owner_user_id, account_id, "valid", logged_in=True))
+        with self._lock:
+            account = self.get_owned_account(owner_user_id, account_id)
+            password = str(password or "")
+            if not password or len(password) > 256:
+                raise TongjiAccountError()
+            service = self.look_service_factory(str(owner_user_id), account_id)
+            try:
+                service.login(username=account["username"], password=password)
+            except LookBrowserUnavailableError as exc:
+                raise BrowserUnavailableError() from exc
+            except LookAuthError as exc:
+                self._set_status(owner_user_id, account_id, "reauth_required")
+                raise ReauthRequiredError() from exc
+            self.credential_store.set(account["credential_key"], password)
+            return self._public(self._set_status(owner_user_id, account_id, "valid", logged_in=True))
 
     def set_default(self, owner_user_id, account_id):
-        self.get_owned_account(owner_user_id, account_id)
         with self._lock:
             accounts = self._read()
-            for account in accounts:
-                if account.get("owner_user_id") == str(owner_user_id):
-                    account["is_default"] = account.get("id") == account_id
-                    account["updated_at"] = now_text()
+            selected = self._require_bound_account(accounts, owner_user_id, account_id)
+            for account in self._bound_accounts(accounts, owner_user_id):
+                account["is_default"] = account is selected
+                account["updated_at"] = now_text()
             self._write(accounts)
-        return self._public(self.get_owned_account(owner_user_id, account_id))
+        return self._public(selected)
 
     def delete(self, owner_user_id, account_id):
-        account = self.get_owned_account(owner_user_id, account_id)
-        self.credential_store.delete(account["credential_key"])
         with self._lock:
-            accounts = [item for item in self._read() if item.get("id") != account_id]
-            owned = [item for item in accounts if item.get("owner_user_id") == str(owner_user_id)]
+            accounts = self._read()
+            account = self._require_bound_account(accounts, owner_user_id, account_id)
+            with self._login_lock(account_id):
+                if self.credential_store.get(account["credential_key"]) is not None:
+                    self.credential_store.delete(account["credential_key"])
+                clear_look_service(owner_user_id, account_id)
+            account.update(auth_status=UNBOUND, is_default=False, updated_at=now_text())
+            owned = self._bound_accounts(accounts, owner_user_id)
             if owned and not any(item.get("is_default") for item in owned):
                 owned[0]["is_default"] = True
             self._write(accounts)
-        clear_look_service(owner_user_id, account_id)
-        try:
-            from services.look_cache_service import get_look_cache_service
-            get_look_cache_service().clear_account(owner_user_id, account_id)
-        except OSError:
-            logging.getLogger(__name__).warning("Failed to clear Look cache for account %s", account_id)
+            try:
+                from services.look_cache_service import get_look_cache_service
+                get_look_cache_service().clear_account(owner_user_id, account_id)
+            except OSError:
+                logger.warning("Failed to clear Look cache for account %s", account_id)
 
 
 _account_service = None

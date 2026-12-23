@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from services.lecture_pipeline import LecturePipeline, render_notification_section
+from services.lecture_pipeline import LecturePipeline, read_notes_status, render_notification_section
 from services.slide_service import SlideServiceError
 
 
@@ -105,7 +105,10 @@ class LecturePipelineTests(unittest.TestCase):
         output.mkdir(parents=True)
         output.joinpath("transcript.txt").write_text("第一部分\n第二部分\n", encoding="utf-8")
         output.joinpath("transcript.srt").write_text("1\n00:00:00,000 --> 00:00:10,000\n第一部分\n", encoding="utf-8")
-        output.joinpath("transcript.json").write_text("{}", encoding="utf-8")
+        output.joinpath("transcript.json").write_text(
+            json.dumps({"utterances": [{"start_time": 0, "end_time": 10000, "transcript": "第一部分"}]}),
+            encoding="utf-8",
+        )
         return output
 
     @staticmethod
@@ -129,16 +132,16 @@ class LecturePipelineTests(unittest.TestCase):
                 class_overview_generator=lambda notes: overview_calls.append(notes),
                 lecture_analyzer=lambda *args: analyzer_calls.append(args),
             ).process(object(), "1", "2", output, resume_transcript=self._checkpoint(output))
-            metadata = json.loads((output / "transcript.json").read_text(encoding="utf-8"))
+            notes_status = json.loads((output / "notes_status.json").read_text(encoding="utf-8"))
 
             self.assertFalse(result.notes_path.is_file())
             self.assertEqual(result.notes_status, "failed")
-            self.assertEqual(metadata["notes_status"], "failed")
-            self.assertEqual(metadata["notes_error"], "模型服务请求失败")
-            self.assertEqual(result.analysis_status, "not_started")
-            self.assertFalse((output / "lecture_analysis.json").exists())
+            self.assertEqual(notes_status["notes_status"], "failed")
+            self.assertEqual(notes_status["notes_error"], "模型服务请求失败")
+            self.assertEqual(result.analysis_status, "failed")
+            self.assertTrue((output / "lecture_analysis.json").exists())
         self.assertEqual(overview_calls, [])
-        self.assertEqual(analyzer_calls, [])
+        self.assertEqual(len(analyzer_calls), 1)
 
     def test_note_failure_logs_exception_chain_and_stack_without_request_secrets(self):
         class ProviderFailure(RuntimeError):
@@ -165,7 +168,7 @@ class LecturePipelineTests(unittest.TestCase):
         self.assertIn("429", diagnostic)
         self.assertIn("failing_generator", diagnostic)
         self.assertIn("notes_generation_start", diagnostic)
-        self.assertIn("pipeline_result notes_status=failed analysis_status=not_started", diagnostic)
+        self.assertIn("pipeline_result notes_status=failed analysis_status=failed", diagnostic)
         self.assertNotIn("api_key=secret", diagnostic)
 
     def test_blank_note_generator_output_fails_notes_before_overview_or_notifications(self):
@@ -180,18 +183,50 @@ class LecturePipelineTests(unittest.TestCase):
                 lecture_analyzer=lambda *args: notification_calls.append(args),
             ).process(object(), "1", "2", output, resume_transcript=self._checkpoint(output))
             self.assertEqual(result.notes_status, "failed")
-            self.assertEqual(result.analysis_status, "not_started")
+            self.assertEqual(result.analysis_status, "failed")
             self.assertFalse((output / "notes.md").exists())
-            self.assertFalse((output / "lecture_analysis.json").exists())
+            payload = json.loads((output / "lecture_analysis.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["notifications_status"], "failed")
+            self.assertEqual(payload["overview_status"], "not_started")
         self.assertEqual(overview_calls, [])
-        self.assertEqual(notification_calls, [])
+        self.assertEqual(len(notification_calls), 1)
 
     def test_whitespace_only_cached_notes_is_not_a_completed_notes_stage(self):
         with tempfile.TemporaryDirectory() as workspace:
             output = self._write_transcript(Path(workspace) / "lecture")
             output.joinpath("notes.md").write_text(" \n ", encoding="utf-8")
-            output.joinpath("transcript.json").write_text('{"notes_status":"success"}', encoding="utf-8")
+            output.joinpath("notes_status.json").write_text('{"notes_status":"success"}', encoding="utf-8")
             self.assertFalse(LecturePipeline._notes_completed(output))
+
+    def test_legacy_transcript_notes_status_reuses_notes_until_sidecar_overrides(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            output = self._write_transcript(Path(workspace) / "lecture")
+            (output / "notes.md").write_text("legacy notes", encoding="utf-8")
+            legacy_payload = {"notes_status": "success",
+                              "utterances": [{"start_time": 0, "end_time": 10000, "transcript": "第一部分"}]}
+            (output / "transcript.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+            self.assertEqual(read_notes_status(output), {"notes_status": "success", "notes_error": ""})
+            self.assertTrue(LecturePipeline._notes_completed(output))
+            result = LecturePipeline(
+                object(), type("Slides", (), {"download": lambda *_args: None})(),
+                note_generator=lambda **_kwargs: (_ for _ in ()).throw(AssertionError("legacy notes must be reused")),
+                class_overview_generator=lambda _notes: {"topics": [{"title": "Topic", "overview": "Overview"}]},
+                lecture_analyzer=lambda *_args: {"local_events": []},
+            ).process(object(), "1", "2", output, resume_transcript=self._checkpoint(output))
+            self.assertEqual(result.notes_status, "success")
+            self.assertEqual((output / "notes.md").read_text(encoding="utf-8"), "legacy notes")
+            self.assertEqual(json.loads((output / "transcript.json").read_text(encoding="utf-8")), legacy_payload)
+            self.assertFalse((output / "notes_status.json").exists())
+
+            (output / "notes_status.json").write_text(
+                '{"notes_status": "failed", "notes_error": "sidecar failed"}', encoding="utf-8"
+            )
+            self.assertEqual(read_notes_status(output), {"notes_status": "failed", "notes_error": "sidecar failed"})
+            self.assertFalse(LecturePipeline._notes_completed(output))
+            for payload in ('{"notes_status": ["success"]}', '{"notes_status": {"value": "success"}}', '[]'):
+                with self.subTest(payload=payload):
+                    (output / "notes_status.json").write_text(payload, encoding="utf-8")
+                    self.assertEqual(read_notes_status(output), {"notes_status": "not_started", "notes_error": ""})
 
     def test_creates_timeline_notes_and_reuses_existing_transcript(self):
         class Transcriber:
@@ -212,7 +247,10 @@ class LecturePipelineTests(unittest.TestCase):
             slides.mkdir(parents=True)
             (output / "transcript.txt").write_text("第一部分\n第二部分\n", encoding="utf-8")
             (output / "transcript.srt").write_text("1\n00:00:00,000 --> 00:00:10,000\n第一部分\n\n2\n00:00:10,000 --> 00:00:20,000\n第二部分\n", encoding="utf-8")
-            (output / "transcript.json").write_text("{}", encoding="utf-8")
+            (output / "transcript.json").write_text(
+                json.dumps({"utterances": [{"start_time": 0, "end_time": 10000, "transcript": "第一部分"}]}),
+                encoding="utf-8",
+            )
             (slides / "index.json").write_text('{"items": []}', encoding="utf-8")
 
             result = LecturePipeline(Transcriber(), Slides(), note_generator=lambda **_kwargs: "# 课堂笔记\n\n内容").process(object(), "1", "2", output, resume_transcript=self._checkpoint(output))
@@ -441,7 +479,7 @@ class LecturePipelineTests(unittest.TestCase):
             second = pipeline.process(object(), "1", "2", output, resume_transcript=self._checkpoint(output))
 
         self.assertEqual(first.notes_status, "failed")
-        self.assertEqual(first.analysis_status, "not_started")
+        self.assertEqual(first.analysis_status, "failed")
         self.assertEqual(second.notes_status, "success")
         self.assertEqual(second.analysis_status, "success")
         self.assertEqual(calls, {"notes": 2, "overview": 1, "analysis": 1, "transcribe": 0, "slides": 1})
@@ -493,7 +531,7 @@ class LecturePipelineTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as workspace:
             output = self._write_transcript(Path(workspace) / "lecture")
-            (output / "transcript.json").write_text('{"notes_status": "fallback"}', encoding="utf-8")
+            (output / "notes_status.json").write_text('{"notes_status": "fallback"}', encoding="utf-8")
             (output / "notes.md").write_text("旧 fallback", encoding="utf-8")
             (output / "lecture_analysis.json").write_text(
                 '{"status": "fallback", "summary": {"source": "fallback"}}', encoding="utf-8"
@@ -506,6 +544,214 @@ class LecturePipelineTests(unittest.TestCase):
         self.assertEqual(result.notes_status, "success")
         self.assertEqual(result.analysis_status, "success")
         self.assertEqual(calls, {"notes": 1, "overview": 1, "analysis": 1})
+
+
+    def test_invalid_transcript_checkpoint_discards_stale_timeline_notes_and_analysis(self):
+        import hashlib
+        from services.bcut_asr_service import TranscriptArtifacts
+        from services.lecture_recovery_service import write_recovery
+
+        identity = {"owner_user_id": "owner", "account_id": "account", "course_id": "course", "lecture_id": "lecture"}
+        cases = ("corrupt_json", "foreign_identity", "missing_utterances", "content_replaced")
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as workspace:
+                output = Path(workspace) / "lecture"
+                output.mkdir(parents=True)
+                old_utterances = [{"start_time": 0, "end_time": 5000, "transcript": "旧转写"}]
+                old_payload = {**identity, "utterances": old_utterances}
+                files = {
+                    "transcript.txt": "旧转写",
+                    "transcript.srt": "1\n00:00:00,000 --> 00:00:05,000\n旧转写\n",
+                    "transcript.json": json.dumps(old_payload, ensure_ascii=False),
+                }
+                for name, content in files.items():
+                    (output / name).write_text(content, encoding="utf-8")
+                checkpoint = {
+                    key: {"path": name, "bytes": (output / name).stat().st_size,
+                          "sha256": hashlib.sha256((output / name).read_bytes()).hexdigest()}
+                    for key, name in (("transcript_txt", "transcript.txt"), ("transcript_srt", "transcript.srt"),
+                                      ("transcript_json", "transcript.json"))
+                }
+                write_recovery(output, {
+                    "schema_version": 1, "identity": identity, "run_id": "run-1", "audio": None,
+                    "remote_task": None, "submission": None, "transcript": checkpoint,
+                }, identity, "run-1")
+                (output / "timeline.txt").write_text("旧时间线", encoding="utf-8")
+                (output / "notes.md").write_text("旧笔记", encoding="utf-8")
+                (output / "notes_status.json").write_text('{"notes_status": "success"}', encoding="utf-8")
+                (output / "lecture_analysis.json").write_text(json.dumps({
+                    "status": "success", "notifications": [],
+                    "class_analysis": {"topics": [{"title": "旧", "overview": "旧分析。"}]},
+                }, ensure_ascii=False), encoding="utf-8")
+                if case == "corrupt_json":
+                    (output / "transcript.json").write_text("{bad", encoding="utf-8")
+                elif case == "foreign_identity":
+                    (output / "transcript.json").write_text(json.dumps({
+                        **identity, "account_id": "foreign", "utterances": old_utterances,
+                    }, ensure_ascii=False), encoding="utf-8")
+                elif case == "missing_utterances":
+                    (output / "transcript.json").write_text(json.dumps(identity), encoding="utf-8")
+                else:
+                    (output / "transcript.txt").write_text("新转写", encoding="utf-8")
+
+                seen = {}
+                new_utterances = [{"start_time": 0, "end_time": 6000, "transcript": "新转写"}]
+
+                class Transcriber:
+                    def transcribe_replay(self, _resource, output_dir, metadata=None, stage_reporter=None, **kwargs):
+                        seen["called"] = True
+                        target = Path(output_dir)
+                        txt, srt, meta = (target / name for name in ("transcript.txt", "transcript.srt", "transcript.json"))
+                        txt.write_text("新转写", encoding="utf-8")
+                        srt.write_text("1\n00:00:00,000 --> 00:00:06,000\n新转写\n", encoding="utf-8")
+                        meta.write_text(json.dumps({**identity, "utterances": new_utterances}, ensure_ascii=False),
+                                        encoding="utf-8")
+                        save = kwargs.get("save_recovery")
+                        if callable(save):
+                            transcript_recovery = {
+                                key: {"path": name, "bytes": (target / name).stat().st_size,
+                                      "sha256": hashlib.sha256((target / name).read_bytes()).hexdigest()}
+                                for key, name in (("transcript_txt", "transcript.txt"),
+                                                  ("transcript_srt", "transcript.srt"),
+                                                  ("transcript_json", "transcript.json"))
+                            }
+                            save({**(kwargs.get("recovery") or {}), "transcript": transcript_recovery})
+                        return TranscriptArtifacts("新转写", new_utterances, txt, srt, meta)
+
+                notes_seen = []
+
+                def notes(**kwargs):
+                    notes_seen.append(kwargs)
+                    return "# 新笔记"
+
+                def reporter(_stage_name):
+                    pass
+
+                reporter.run_id = "run-1"
+                look = type("Look", (), {"get_replay_resource": lambda self, *_args: object()})()
+                result = LecturePipeline(
+                    Transcriber(), type("Slides", (), {"download": lambda *_args: None})(),
+                    note_generator=notes,
+                    class_overview_generator=lambda _notes: {"topics": [{"title": "新", "overview": "新分析。"}]},
+                    lecture_analyzer=lambda *_args: {"local_events": []}, analysis_debug=False,
+                ).process(look, "course", "lecture", output, metadata=identity, stage_reporter=reporter)
+                self.assertTrue(seen.get("called"))
+                self.assertEqual(result.transcript.text, "新转写")
+                self.assertEqual(notes_seen[0]["transcript"], "新转写")
+                self.assertIn("新转写", notes_seen[0]["timeline"])
+                self.assertNotIn("旧", notes_seen[0]["timeline"])
+                self.assertEqual((output / "notes.md").read_text(encoding="utf-8"), "# 新笔记\n")
+                self.assertIn("新分析", (output / "lecture_analysis.json").read_text(encoding="utf-8"))
+                recovery = json.loads((output / "recovery.json").read_text(encoding="utf-8"))
+                self.assertEqual(recovery["transcript"]["transcript_json"]["sha256"],
+                                 hashlib.sha256((output / "transcript.json").read_bytes()).hexdigest())
+
+
+    def test_failed_private_transcript_checkpoint_never_falls_back_to_manifest_sizes(self):
+        import hashlib
+        from services.bcut_asr_service import TranscriptArtifacts
+        from services.lecture_recovery_service import write_recovery
+
+        identity = {"owner_user_id": "owner", "account_id": "account", "course_id": "course", "lecture_id": "lecture"}
+        with tempfile.TemporaryDirectory() as workspace:
+            output = Path(workspace) / "lecture"
+            output.mkdir(parents=True)
+            utterances = [{"start_time": 0, "end_time": 5000, "transcript": "课堂内容"}]
+            (output / "transcript.txt").write_text("课堂内容\n", encoding="utf-8")
+            (output / "transcript.srt").write_text("1\n00:00:00,000 --> 00:00:05,000\n课堂内容\n", encoding="utf-8")
+            (output / "transcript.json").write_text(
+                json.dumps({**identity, "utterances": utterances}, ensure_ascii=False), encoding="utf-8")
+            checkpoint = {
+                key: {"path": name, "bytes": (output / name).stat().st_size,
+                      "sha256": hashlib.sha256((output / name).read_bytes()).hexdigest()}
+                for key, name in (("transcript_txt", "transcript.txt"), ("transcript_srt", "transcript.srt"),
+                                  ("transcript_json", "transcript.json"))
+            }
+            write_recovery(output, {
+                "schema_version": 1, "identity": identity, "run_id": "run-1", "audio": None,
+                "remote_task": None, "submission": None, "transcript": checkpoint,
+            }, identity, "run-1")
+            (output / "transcript.txt").write_text("XXXXXXXXXXXX\n", encoding="utf-8")
+            weak = {key: {"path": entry["path"], "bytes": entry["bytes"]} for key, entry in checkpoint.items()}
+            self.assertEqual((output / "transcript.txt").stat().st_size, weak["transcript_txt"]["bytes"])
+            (output / "timeline.txt").write_text("旧时间线", encoding="utf-8")
+            (output / "notes.md").write_text("旧笔记", encoding="utf-8")
+            (output / "notes_status.json").write_text('{"notes_status": "success"}', encoding="utf-8")
+            (output / "lecture_analysis.json").write_text('{"status": "success"}', encoding="utf-8")
+            seen, notes_seen = [], []
+            new_utterances = [{"start_time": 0, "end_time": 6000, "transcript": "新转写"}]
+
+            class Transcriber:
+                def transcribe_replay(self, _resource, output_dir, metadata=None, stage_reporter=None, **_kwargs):
+                    seen.append(True)
+                    target = Path(output_dir)
+                    txt, srt, meta = (target / name for name in ("transcript.txt", "transcript.srt", "transcript.json"))
+                    txt.write_text("新转写\n", encoding="utf-8")
+                    srt.write_text("1\n00:00:00,000 --> 00:00:06,000\n新转写\n", encoding="utf-8")
+                    meta.write_text(json.dumps({**identity, "utterances": new_utterances}, ensure_ascii=False),
+                                    encoding="utf-8")
+                    return TranscriptArtifacts("新转写", new_utterances, txt, srt, meta)
+
+            def notes(**kwargs):
+                notes_seen.append(kwargs)
+                return "# 新笔记"
+
+            def reporter(_stage_name):
+                pass
+
+            reporter.run_id = "run-1"
+            look = type("Look", (), {"get_replay_resource": lambda self, *_args: object()})()
+            result = LecturePipeline(
+                Transcriber(), type("Slides", (), {"download": lambda *_args: None})(),
+                note_generator=notes,
+                class_overview_generator=lambda _notes: {"topics": [{"title": "新", "overview": "新分析。"}]},
+                lecture_analyzer=lambda *_args: {"local_events": []}, analysis_debug=False,
+            ).process(look, "course", "lecture", output, metadata=identity, resume_transcript=weak,
+                      stage_reporter=reporter)
+            self.assertEqual(seen, [True])
+            self.assertEqual(result.transcript.text, "新转写")
+            self.assertEqual(notes_seen[0]["transcript"], "新转写")
+            self.assertNotIn("XXXXXXXXXXXX", notes_seen[0]["timeline"])
+            self.assertNotIn("旧", notes_seen[0]["timeline"])
+            self.assertEqual((output / "transcript.txt").read_text(encoding="utf-8"), "新转写\n")
+            recovery = json.loads((output / "recovery.json").read_text(encoding="utf-8"))
+            self.assertIsNone(recovery["transcript"])
+
+    def test_stale_artifact_cleanup_failure_aborts_before_asr(self):
+        from unittest.mock import patch
+
+        identity = {"owner_user_id": "owner", "account_id": "account", "course_id": "course", "lecture_id": "lecture"}
+        with tempfile.TemporaryDirectory() as workspace:
+            output = Path(workspace) / "lecture"
+            output.mkdir(parents=True)
+            (output / "timeline.txt").write_text("旧时间线", encoding="utf-8")
+            (output / "notes.md").write_text("旧笔记", encoding="utf-8")
+            (output / "notes_status.json").write_text('{"notes_status": "success"}', encoding="utf-8")
+            (output / "lecture_analysis.json").write_text('{"status": "success"}', encoding="utf-8")
+            called = []
+
+            class Transcriber:
+                def transcribe_replay(self, *_args, **_kwargs):
+                    called.append(True)
+                    raise AssertionError("ASR must not run after stale cleanup fails")
+
+            original_unlink = Path.unlink
+
+            def deny_notes(path, *args, **kwargs):
+                if path.name == "notes.md":
+                    raise PermissionError("locked")
+                return original_unlink(path, *args, **kwargs)
+
+            pipeline = LecturePipeline(
+                Transcriber(), type("Slides", (), {"download": lambda *_args: None})(),
+                note_generator=lambda **_kwargs: "# 新笔记", analysis_debug=False,
+            )
+            with patch.object(Path, "unlink", deny_notes):
+                with self.assertRaises(PermissionError):
+                    pipeline.process(object(), "course", "lecture", output, metadata=identity)
+            self.assertEqual(called, [])
+            self.assertTrue((output / "notes.md").is_file())
+            self.assertEqual((output / "notes.md").read_text(encoding="utf-8"), "旧笔记")
 
 
 if __name__ == "__main__":

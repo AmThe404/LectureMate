@@ -8,11 +8,12 @@ from unittest.mock import Mock, patch
 
 from flask import Flask
 
+from routes.folder_routes import folder_bp
 from routes.note_routes import note_bp
 from routes import look_routes
-from services import note_service
+from services import lecture_processing_service, note_service
 from services.bcut_asr_service import TranscriptArtifacts
-from services.lecture_manifest_service import complete_attempt, create_attempt, read_manifest, update_attempt
+from services.lecture_manifest_service import complete_attempt, create_attempt, read_manifest, update_attempt, write_manifest
 from services.lecture_processing_service import KeyedLockRegistry
 from services.processing_task_service import ProcessingTaskService
 
@@ -58,12 +59,13 @@ class LookNoteLifecycleTests(unittest.TestCase):
         self.generation = self.root / "generations" / attempt["run_id"]
         (self.generation / "slides").mkdir(parents=True)
         (self.generation / "slides/status.json").write_text('{"status": "skipped_no_slides", "count": 0}', encoding="utf-8")
-        for name, content in {"notes.md": "note", "transcript.txt": "transcript", "transcript.srt": "srt", "transcript.json": json.dumps({**self.identity, "notes_status": "success"}), "lecture_analysis.json": json.dumps({"status": "success", "class_analysis": {"groups": [{"category": "other", "points": ["analysis"]}]}, "notifications": []}), "timeline.txt": "timeline", "slides/index.json": '{"items": []}'}.items():
+        for name, content in {"notes.md": "note", "notes_status.json": json.dumps({"notes_status": "success"}), "transcript.txt": "transcript", "transcript.srt": "srt", "transcript.json": json.dumps({**self.identity, "utterances": [{"start_time": 0, "end_time": 10000, "transcript": "transcript"}]}), "lecture_analysis.json": json.dumps({"status": "success", "class_analysis": {"groups": [{"category": "other", "points": ["analysis"]}]}, "notifications": []}), "timeline.txt": "timeline", "slides/index.json": '{"items": []}'}.items():
             (self.generation / name).write_text(content, encoding="utf-8")
         self.app = Flask(__name__)
         self.app.secret_key = "test"
         self.app.register_blueprint(note_bp, url_prefix="/api/notes")
         self.app.register_blueprint(look_routes.look_bp, url_prefix="/api/look")
+        self.app.register_blueprint(folder_bp, url_prefix="/api/folders")
         with self.app.test_request_context():
             self.note = self.sync_note()
         complete_attempt(self.root, attempt, look_routes._generation_artifacts(self.generation), self.note["id"])
@@ -181,26 +183,46 @@ class LookNoteLifecycleTests(unittest.TestCase):
                           "lecture_sequence_label": "2026-9-4", "lecture_date": "2026-09-23",
                           "lecture_date_source": "class_begin"}
         manager = self.owned_manager()
-        def publish_cached_note(_output, _identity, **kwargs):
-            kwargs["sync_note"](self.generation, self.note["id"])
-            return {}, False
+        original_complete = lecture_processing_service.complete_attempt
+        before_commit = {}
+
+        def observe_before_commit(*args, **kwargs):
+            note = note_service.find_note_by_source(
+                note_service.read_notes(), "student", "look", "course", "lecture", "account")
+            summary = next(item for item in note_service.read_note_summaries() if item["id"] == self.note["id"])
+            before_commit.update(title=note["title"], source=dict(note["source"]),
+                                 summary_title=summary["title"], summary_source=dict(summary["source"]))
+            return original_complete(*args, **kwargs)
 
         with patch.object(look_routes, "cached_look_note_metadata", return_value=fresh_metadata) as lookup, \
-             patch.object(look_routes._lecture_processing, "process", side_effect=publish_cached_note), \
-             patch.object(look_routes, "lecture_result_payload_for_output", return_value={"note_status": "active"}):
+             patch.object(look_routes, "BcutTranscriptionService"), \
+             patch("services.lecture_pipeline.generate_markdown_notes", return_value="second content"), \
+             patch("services.lecture_pipeline.generate_structured_class_overview", return_value={"topics": [{"title": "second analysis", "overview": "second analysis 概述。"}]}), \
+             patch("services.lecture_pipeline.extract_structured_notification_events", return_value={"local_events": []}), \
+             patch.object(lecture_processing_service, "complete_attempt", side_effect=observe_before_commit):
             payload, started = look_routes.process_manifest_lecture(
-                manager, "student", "account", "course", "lecture", operation="regenerate")
+                manager, "student", "account", "course", "lecture", operation="regenerate", username="student")
         lookup.assert_called_once_with(manager, "student", "account", "course", "lecture")
-        self.assertFalse(started)
+        self.assertTrue(started)
         self.assertEqual(payload["note_status"], "active")
-        refreshed = note_service.find_note_by_source(note_service.read_notes(), "student", "look",
-                                                     "course", "lecture", "account")
-        self.assertEqual(refreshed["source"]["lecture_date"], "2026-09-23")
-        self.assertEqual(refreshed["source"]["lecture_date_source"], "class_begin")
+        self.assertEqual(before_commit["title"], "lecture")
+        self.assertEqual(before_commit["summary_title"], "lecture")
+        for key in ("course_name", "lecture_name", "lecture_date", "lecture_date_source", "lecture_sequence_label"):
+            self.assertNotIn(key, before_commit["source"])
+            self.assertNotIn(key, before_commit["summary_source"])
+        note = self.client.get(f'/api/notes/{self.note["id"]}').get_json()["data"]
+        self.assertEqual(note["title"], fresh_metadata["lecture_name"])
+        for key in ("course_name", "lecture_name", "lecture_date", "lecture_date_source", "lecture_sequence_label"):
+            self.assertEqual(note["source"][key], fresh_metadata[key])
+        listed = next(item for item in self.client.get("/api/notes").get_json()["data"] if item["id"] == self.note["id"])
+        self.assertEqual(listed["title"], fresh_metadata["lecture_name"])
+        for key in ("course_name", "lecture_name", "lecture_date", "lecture_date_source", "lecture_sequence_label"):
+            self.assertEqual(listed["source"][key], fresh_metadata[key])
 
     def test_completed_missing_note_is_allowed_to_reach_recovery_worker(self):
         note_service.write_notes([])
         tasks = Mock()
+        tasks.list_owned.return_value = []
         tasks.create_or_get_active.return_value = ({"id": "task"}, True)
         with patch.object(look_routes, "get_processing_task_service", return_value=tasks), patch.object(look_routes, "enqueue_processing_task"):
             task, result = look_routes.enqueue_lecture_processing_task("student", "account", "course", "lecture")
@@ -392,6 +414,7 @@ class LookNoteLifecycleTests(unittest.TestCase):
     def test_explicit_processing_routes_queue_distinct_operations_without_restoring(self):
         self.client.delete(f'/api/notes/{self.note["id"]}')
         tasks = Mock()
+        tasks.list_owned.return_value = []
         tasks.create_or_get_active.return_value = ({"id": "task", "status": "queued"}, True)
         tasks.enqueue_regeneration.return_value = ({"id": "task", "status": "queued", "operation": "regenerate"}, True)
         manager = Mock()
@@ -545,6 +568,7 @@ class LookNoteLifecycleTests(unittest.TestCase):
 
     def test_current_account_operations_and_conflicting_task(self):
         tasks = Mock()
+        tasks.list_owned.return_value = []
         tasks.create_or_get_active.return_value = ({"id": "task", "status": "running", "operation": "regenerate"}, False)
         tasks.enqueue_regeneration.return_value = ({"id": "task", "status": "running", "operation": "regenerate"}, False)
         with patch.object(look_routes, "get_processing_task_service", return_value=tasks), patch.object(look_routes, "get_tongji_account_service", return_value=Mock()), patch.object(look_routes, "current_account_id", return_value="account"), patch.object(look_routes, "enqueue_processing_task") as enqueue:
@@ -579,7 +603,7 @@ class LookNoteLifecycleTests(unittest.TestCase):
         notes.assert_called_once()
         if fail_notes:
             overview.assert_not_called()
-            analysis.assert_not_called()
+            analysis.assert_called_once()
         else:
             overview.assert_called_once_with("new AI notes\n")
             analysis.assert_called_once()
@@ -867,15 +891,170 @@ class LookNoteLifecycleTests(unittest.TestCase):
         self.assertIn(active["run_id"], note_service.read_legacy_note(self.note["id"])["artifacts"]["transcript_txt"])
 
     def test_termination_before_manifest_commit_never_exposes_new_note(self):
+        (self.generation / "lecture_analysis.json").write_text(json.dumps({
+            "status": "success",
+            "class_analysis": {"groups": [{"category": "other", "points": ["analysis"]}]},
+            "notifications": [{"text": "old notice"}],
+        }), encoding="utf-8")
+        complete_attempt(self.root, read_manifest(self.root, self.identity)["latest_attempt"],
+                         look_routes._generation_artifacts(self.generation), self.note["id"])
         old = read_manifest(self.root, self.identity)["active_result"]
-        with patch.object(look_routes, "look_note_metadata", return_value={}), patch.object(look_routes, "BcutTranscriptionService"), patch("services.lecture_pipeline.generate_markdown_notes", return_value="second content"), patch("services.lecture_pipeline.generate_structured_class_overview", return_value={"topics": [{"title": "second analysis", "overview": "second analysis 概述。"}]}), patch("services.lecture_pipeline.extract_structured_notification_events", return_value={"local_events": []}), patch("services.lecture_processing_service.complete_attempt", side_effect=KeyboardInterrupt("terminated before manifest")):
+        with patch.object(look_routes, "cached_look_note_metadata", return_value={"course_name": "课程", "lecture_name": "课次"}), patch.object(look_routes, "BcutTranscriptionService"), patch("services.lecture_pipeline.generate_markdown_notes", return_value="second content"), patch("services.lecture_pipeline.generate_structured_class_overview", return_value={"topics": [{"title": "second analysis", "overview": "second analysis 概述。"}]}), patch("services.lecture_pipeline.extract_structured_notification_events", return_value={"local_events": []}), patch("services.lecture_processing_service.complete_attempt", side_effect=KeyboardInterrupt("terminated before manifest")):
             with self.assertRaises(KeyboardInterrupt):
                 look_routes.process_manifest_lecture(self.owned_manager(), "student", "account", "course", "lecture", operation="regenerate", username="student")
         self.assertEqual(read_manifest(self.root, self.identity)["active_result"], old)
         note = self.client.get(f'/api/notes/{self.note["id"]}').get_json()["data"]
         self.assertEqual(note["content"], "note")
+        self.assertEqual(note["title"], "lecture")
+        self.assertNotIn("course_name", note["source"])
         self.assertEqual(note["analysis"]["class_analysis"], {"groups": [{"category": "other", "points": ["analysis"]}]})
         self.assertIn(old["run_id"], note["artifacts"]["transcript_txt"])
+        summary = next(item for item in note_service.read_note_summaries() if item["id"] == self.note["id"])
+        self.assertEqual(summary["preview"], "note")
+        self.assertEqual(summary["title"], "lecture")
+        self.assertTrue(summary["has_analysis"])
+        self.assertTrue(summary["has_notices"])
+
+    def test_successful_replacement_publishes_new_title_and_course_metadata(self):
+        with patch.object(look_routes, "cached_look_note_metadata", return_value={"course_name": "课程", "lecture_name": "课次"}), patch.object(look_routes, "BcutTranscriptionService"), patch("services.lecture_pipeline.generate_markdown_notes", return_value="second content"), patch("services.lecture_pipeline.generate_structured_class_overview", return_value={"topics": [{"title": "second analysis", "overview": "second analysis 概述。"}]}), patch("services.lecture_pipeline.extract_structured_notification_events", return_value={"local_events": []}):
+            payload, started = look_routes.process_manifest_lecture(
+                self.owned_manager(), "student", "account", "course", "lecture", operation="regenerate", username="student"
+            )
+        self.assertTrue(started)
+        note = self.client.get(f'/api/notes/{self.note["id"]}').get_json()["data"]
+        self.assertEqual(note["content"], "second content")
+        self.assertEqual(note["title"], "课次")
+        self.assertEqual(note["source"]["course_name"], "课程")
+        self.assertEqual(note["source"]["lecture_name"], "课次")
+        active = read_manifest(self.root, self.identity)["active_result"]
+        self.assertEqual(active["display"]["title"], "课次")
+        self.assertEqual(active["display"]["source"]["course_name"], "课程")
+
+    def test_new_run_after_interrupted_replacement_keeps_committed_display(self):
+        with patch.object(look_routes, "cached_look_note_metadata", return_value={"course_name": "课程", "lecture_name": "课次"}), patch.object(look_routes, "BcutTranscriptionService"), patch("services.lecture_pipeline.generate_markdown_notes", return_value="second content"), patch("services.lecture_pipeline.generate_structured_class_overview", return_value={"topics": [{"title": "second analysis", "overview": "second analysis 概述。"}]}), patch("services.lecture_pipeline.extract_structured_notification_events", return_value={"local_events": []}), patch("services.lecture_processing_service.complete_attempt", side_effect=KeyboardInterrupt("terminated before manifest")):
+            with self.assertRaises(KeyboardInterrupt):
+                look_routes.process_manifest_lecture(self.owned_manager(), "student", "account", "course", "lecture", operation="regenerate", username="student")
+        self.assertEqual(self.client.get(f'/api/notes/{self.note["id"]}').get_json()["data"]["title"], "lecture")
+        with patch.object(look_routes, "cached_look_note_metadata", return_value={"course_name": "新课程", "lecture_name": "新课次"}), patch.object(look_routes, "BcutTranscriptionService"), patch.object(look_routes, "LecturePipeline") as pipeline:
+            pipeline.return_value.process.side_effect = RuntimeError("stop before publish")
+            with self.assertRaises(RuntimeError):
+                look_routes.process_manifest_lecture(self.owned_manager(), "student", "account", "course", "lecture", operation="regenerate", username="student")
+        note = self.client.get(f'/api/notes/{self.note["id"]}').get_json()["data"]
+        self.assertEqual(note["title"], "lecture")
+        self.assertNotIn("course_name", note["source"])
+        summary = next(item for item in note_service.read_note_summaries() if item["id"] == self.note["id"])
+        self.assertEqual(summary["title"], "lecture")
+
+    def test_user_title_edit_during_interrupted_replacement_is_not_hidden(self):
+        with patch.object(look_routes, "cached_look_note_metadata", return_value={"course_name": "课程", "lecture_name": "课次"}), patch.object(look_routes, "BcutTranscriptionService"), patch("services.lecture_pipeline.generate_markdown_notes", return_value="second content"), patch("services.lecture_pipeline.generate_structured_class_overview", return_value={"topics": [{"title": "second analysis", "overview": "second analysis 概述。"}]}), patch("services.lecture_pipeline.extract_structured_notification_events", return_value={"local_events": []}), patch("services.lecture_processing_service.complete_attempt", side_effect=KeyboardInterrupt("terminated before manifest")):
+            with self.assertRaises(KeyboardInterrupt):
+                look_routes.process_manifest_lecture(self.owned_manager(), "student", "account", "course", "lecture", operation="regenerate", username="student")
+        listed = lambda: next(item for item in self.client.get("/api/notes").get_json()["data"]
+                              if item["id"] == self.note["id"])["title"]
+        detail_response = self.client.get(f'/api/notes/{self.note["id"]}')
+        self.assertEqual(detail_response.get_json()["data"]["title"], "lecture")
+        self.assertEqual(listed(), "lecture")
+        response = self.client.put(
+            f'/api/notes/{self.note["id"]}', json={"title": "我的标题", "content": "my content"},
+            headers={"If-Match": detail_response.headers["ETag"]},
+        )
+        self.assertEqual(response.status_code, 200)
+        note = self.client.get(f'/api/notes/{self.note["id"]}').get_json()["data"]
+        self.assertEqual(note["title"], "我的标题")
+        self.assertNotIn("course_name", note["source"])
+        self.assertEqual(listed(), "我的标题")
+        summary = next(item for item in note_service.read_note_summaries() if item["id"] == self.note["id"])
+        self.assertEqual(summary["title"], "我的标题")
+        with patch.object(look_routes, "cached_look_note_metadata", return_value={"course_name": "课程", "lecture_name": "课次"}), patch.object(look_routes, "BcutTranscriptionService"), patch("services.lecture_pipeline.generate_markdown_notes", return_value="third content"), patch("services.lecture_pipeline.generate_structured_class_overview", return_value={"topics": [{"title": "third analysis", "overview": "third analysis 概述。"}]}), patch("services.lecture_pipeline.extract_structured_notification_events", return_value={"local_events": []}):
+            payload, started = look_routes.process_manifest_lecture(self.owned_manager(), "student", "account", "course", "lecture", operation="regenerate", username="student")
+        self.assertTrue(started)
+        note = self.client.get(f'/api/notes/{self.note["id"]}').get_json()["data"]
+        self.assertEqual(note["title"], "我的标题")
+        self.assertEqual(note["source"]["course_name"], "课程")
+        self.assertEqual(note["source"]["lecture_name"], "课次")
+        self.assertEqual(listed(), "我的标题")
+
+    def _legacy_interrupted_manifest(self):
+        old_display = {
+            "title": "lecture", "title_origin": "generated",
+            "source": {"course_name": "", "lecture_name": "", "lecture_date": "",
+                       "lecture_date_source": "", "lecture_sequence_label": ""},
+        }
+        manifest = read_manifest(self.root, self.identity)
+        manifest["latest_attempt"].update({
+            "run_id": "legacy-interrupted-run", "operation": "regenerate", "status": "interrupted",
+            "stage": "note_sync", "pending_display": old_display,
+        })
+        write_manifest(self.root, manifest)
+        raw = note_service.read_legacy_note(self.note["id"])
+        note_service.write_notes([{
+            **raw, "title": "新课次", "title_origin": "generated",
+            "source": {**raw["source"], "course_name": "新课程", "lecture_name": "新课次"},
+        }])
+
+    def test_legacy_interrupted_pending_display_masks_unpublished_metadata(self):
+        self._legacy_interrupted_manifest()
+        note = self.client.get(f'/api/notes/{self.note["id"]}').get_json()["data"]
+        self.assertEqual(note["title"], "lecture")
+        self.assertNotIn("course_name", note["source"])
+        summary = next(item for item in note_service.read_note_summaries() if item["id"] == self.note["id"])
+        self.assertEqual(summary["title"], "lecture")
+
+    def test_new_run_materializes_legacy_pending_display_before_overwriting_attempt(self):
+        self._legacy_interrupted_manifest()
+        with patch.object(look_routes, "cached_look_note_metadata", return_value={"course_name": "新课程", "lecture_name": "新课次"}), patch.object(look_routes, "BcutTranscriptionService"), patch.object(look_routes, "LecturePipeline") as pipeline:
+            pipeline.return_value.process.side_effect = RuntimeError("stop before publish")
+            with self.assertRaises(RuntimeError):
+                look_routes.process_manifest_lecture(self.owned_manager(), "student", "account", "course", "lecture", operation="regenerate", username="student")
+        manifest = read_manifest(self.root, self.identity)
+        self.assertEqual(manifest["active_result"]["display"]["title"], "lecture")
+        self.assertNotIn("pending_display", manifest["latest_attempt"])
+        note = self.client.get(f'/api/notes/{self.note["id"]}').get_json()["data"]
+        self.assertEqual(note["title"], "lecture")
+        self.assertNotIn("course_name", note["source"])
+        summary = next(item for item in note_service.read_note_summaries() if item["id"] == self.note["id"])
+        self.assertEqual(summary["title"], "lecture")
+
+    def test_cached_restore_does_not_rewrite_active_generation_display(self):
+        old_display = {
+            "title": "已发布标题", "title_origin": "generated",
+            "source": {"course_name": "旧课程", "lecture_name": "旧课次", "lecture_date": "",
+                       "lecture_date_source": "", "lecture_sequence_label": ""},
+        }
+        manifest = read_manifest(self.root, self.identity)
+        complete_attempt(self.root, manifest["latest_attempt"], manifest["active_result"]["artifacts"],
+                         self.note["id"], display=old_display)
+        display_path = self.generation / "lecture_display.json"
+        display_path.write_text(json.dumps(old_display, ensure_ascii=False), encoding="utf-8")
+        before = display_path.read_bytes()
+        note_service.write_notes([])
+        with patch.object(look_routes, "look_note_metadata", return_value={"course_name": "新课程", "lecture_name": "新课次"}), patch.object(look_routes, "LecturePipeline") as pipeline:
+            payload, started = look_routes.process_manifest_lecture(
+                Mock(), "student", "account", "course", "lecture", username="student")
+        self.assertFalse(started)
+        pipeline.assert_not_called()
+        self.assertEqual(display_path.read_bytes(), before)
+        note = self.client.get(f'/api/notes/{self.note["id"]}').get_json()["data"]
+        self.assertEqual(note["title"], "已发布标题")
+        self.assertEqual(note["source"]["course_name"], "旧课程")
+
+    def test_cached_restore_without_committed_display_ignores_live_metadata(self):
+        note_service.write_notes([])
+        with patch.object(look_routes, "look_note_metadata", return_value={
+                "course_name": "新课程", "lecture_name": "新课次", "lecture_date": "2026-12-19",
+                "lecture_date_source": "class_begin", "lecture_sequence_label": "2026-12-19"}), \
+             patch.object(look_routes, "LecturePipeline") as pipeline:
+            payload, started = look_routes.process_manifest_lecture(
+                Mock(), "student", "account", "course", "lecture", username="student")
+        self.assertFalse(started)
+        pipeline.assert_not_called()
+        note = self.client.get(f'/api/notes/{self.note["id"]}').get_json()["data"]
+        self.assertEqual(note["title"], "lecture")
+        summary = next(item for item in note_service.read_note_summaries() if item["id"] == self.note["id"])
+        self.assertEqual(summary["title"], "lecture")
+        for key in ("course_name", "lecture_name", "lecture_date", "lecture_date_source", "lecture_sequence_label"):
+            self.assertNotIn(key, note["source"])
+            self.assertNotIn(key, summary["source"])
 
     def test_deletion_during_reprocess_then_restore_uses_new_active_generation(self):
         self.run_force_with_concurrent_delete()
@@ -927,6 +1106,42 @@ class LookNoteLifecycleTests(unittest.TestCase):
         with patch.object(look_routes, "look_note_metadata", return_value={}), patch.object(look_routes, "LecturePipeline") as pipeline:
             payload, started = look_routes.process_manifest_lecture(Mock(), "student", "account", "course", "lecture", username="student")
         self.assertTrue(started)
+
+    def test_first_publication_crash_after_note_sync_hides_note_from_summaries(self):
+        note_service.write_notes([])
+        (self.root / "manifest.json").unlink()
+        files = {path.relative_to(self.generation): path.read_bytes() for path in self.generation.rglob("*") if path.is_file()}
+        manager = Mock()
+        manager.call.side_effect = lambda _user, _account, action: action(Mock())
+
+        def produce(_service, _course, _lecture, stage, **_kwargs):
+            for relative, content in files.items():
+                destination = stage / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(content)
+            return SimpleNamespace(llm_completed=True)
+
+        with patch.object(look_routes, "look_note_metadata", return_value={}), patch.object(look_routes, "LecturePipeline") as pipeline, patch.object(look_routes, "BcutTranscriptionService"), patch("services.lecture_processing_service.complete_attempt", side_effect=KeyboardInterrupt("terminated before manifest")):
+            pipeline.return_value.process.side_effect = produce
+            with self.assertRaises(KeyboardInterrupt):
+                look_routes.process_manifest_lecture(manager, "student", "account", "course", "lecture", username="student")
+        raw_notes = json.loads((Path(self.workspace.name) / "notes.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(raw_notes), 1)
+        self.assertIsNone(read_manifest(self.root, self.identity)["active_result"])
+        self.assertEqual(note_service.read_note_summaries(), [])
+        self.assertEqual(self.client.get(f'/api/notes/{raw_notes[0]["id"]}').status_code, 404)
+        self.assertEqual(self.client.get("/api/notes").get_json()["data"], [])
+        raw_notes[0]["folder_id"] = "folder-1"
+        (Path(self.workspace.name) / "notes.json").write_text(json.dumps(raw_notes), encoding="utf-8")
+        with patch("routes.folder_routes.read_folders",
+                   return_value=[{"id": "folder-1", "name": "Folder", "user_id": "student"}]):
+            folders = self.client.get("/api/folders").get_json()["data"]["folders"]
+        self.assertEqual(folders[0]["note_count"], 0)
+
+    def test_summary_requires_active_generation_analysis(self):
+        (self.generation / "lecture_analysis.json").unlink()
+        self.assertEqual(self.client.get(f'/api/notes/{self.note["id"]}').status_code, 404)
+        self.assertEqual(note_service.read_note_summaries(), [])
 
     def test_invalid_manifest_never_exposes_active_note_detail_or_export(self):
         manifest_path = self.root / "manifest.json"

@@ -158,6 +158,9 @@ class TongjiAccountServiceTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in self.service.list_accounts("user-a") if item["is_default"]], [second["id"]])
         self.service.delete("user-a", second["id"])
         self.assertEqual([item["id"] for item in self.service.list_accounts("user-a") if item["is_default"]], [first["id"]])
+        rebound = self.service.bind("user-a", "22500002", "new-secret")
+        self.assertEqual(rebound["id"], second["id"])
+        self.assertEqual(self.service.get_active_account("user-a")["id"], first["id"])
 
     def test_deduplicates_legacy_metadata_and_preserves_current_credential(self):
         canonical = {
@@ -264,7 +267,10 @@ class TongjiAccountServiceTests(unittest.TestCase):
 
         self.service.delete("user-a", account["id"])
         self.assertIsNone(self.store.get(f"user-a:{account['id']}"))
-        self.assertEqual(json.loads(self.service.accounts_file.read_text(encoding="utf-8")), [])
+        self.assertEqual(self.service.list_accounts("user-a"), [])
+        stored = json.loads(self.service.accounts_file.read_text(encoding="utf-8"))
+        self.assertEqual([(item["id"], item["auth_status"], item["is_default"]) for item in stored],
+                         [(account["id"], "unbound", False)])
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 {
   "name": "voice-note-app",
   "version": "1.0.0",
-  "description": "智能语音笔记系统桌面版",
+  "description": "LectureMate 智能课程整理系统",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
@@ -9,7 +9,7 @@
   },
   "build": {
     "appId": "com.voicenote.desktop",
-    "productName": "智能语音笔记系统",
+    "productName": "LectureMate",
     "directories": {
       "output": "../dist"
     },
@@ -45,11 +45,12 @@
       "target": "nsis"
     },
     "nsis": {
+      "artifactName": "LectureMate-Setup-${version}-Chromium.${ext}",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "智能语音笔记系统"
+      "shortcutName": "LectureMate"
     }
   },
   "devDependencies": {

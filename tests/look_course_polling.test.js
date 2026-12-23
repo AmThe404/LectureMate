@@ -19,7 +19,11 @@ test("background task polling never reloads the course or lecture lists", () => 
 test("course task snapshots are subscribed from the single task center polling owner", () => {
   assert.match(source, /task-center:updated/);
   assert.match(source, /window\.TaskCenter\.ready/);
-  assert.doesNotMatch(source, /setInterval|pollingTimer|request\("\/api\/tasks"\)/);
+  assert.doesNotMatch(source, /pollingTimer|request\("\/api\/tasks"\)/);
+  // The only local timer repaints the waiting_retry countdown; it never polls.
+  const timers = source.match(/setInterval\([^)]*\)/g) || [];
+  assert.deepEqual(timers, ["setInterval(tickCountdown, 1000)"]);
+  assert.doesNotMatch(source, /setInterval\(loadLectures/);
 });
 
 test("stale lecture metadata is refreshed silently without resetting live task state", () => {
@@ -40,14 +44,14 @@ test("manual refresh forces a Look refresh and retains cached rows on failure", 
   assert.match(source, /Look 课次已刷新/);
 });
 
-function coursePage({ failure, tasks = [], taskReady, snapshot, lectureItems, delayedStatuses, delayedReview, search, replayEnabled = "true", processingEnabled = "false", accountId = "", lectureSource = search ? "search" : "enrolled" } = {}) {
+function coursePage({ failure, tasks = [], taskReady, snapshot, lectureItems, delayedStatuses, delayedReview, search, replayEnabled = "true", processingEnabled = "false", accountId = "", lectureSource = search ? "search" : "enrolled", onStatusesRequest } = {}) {
   const elements = {};
   const listeners = {};
   const requests = [];
   const node = () => ({
     children: [],
     addEventListener(name, handler) { this[name] = handler; },
-    replaceChildren(...items) { this.children = items; this.textContent = ""; },
+    replaceChildren(...items) { this.textContent = ""; this.append(...items); },
     append(...items) { items.forEach((item) => this.insertBefore(item, null)); },
     insertBefore(item, before) {
       if (item.parentNode) item.remove();
@@ -59,7 +63,20 @@ function coursePage({ failure, tasks = [], taskReady, snapshot, lectureItems, de
       if (this.parentNode) this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1);
       this.parentNode = null;
     },
-    setAttribute(name, value) { this[name] = value; },
+    // Mirror the browser: the attribute keeps the raw relative path while the
+    // href property resolves it to an absolute URL.
+    setAttribute(name, value) {
+      if (name === "href") this._attributes = { ...this._attributes, href: String(value) };
+      else this[name] = value;
+    },
+    getAttribute(name) {
+      return this._attributes?.[name] ?? (name === "href" ? null : this[name] === undefined ? null : String(this[name]));
+    },
+    set href(value) { this.setAttribute("href", value); },
+    get href() {
+      const raw = this.getAttribute("href");
+      return raw === null ? undefined : new URL(raw, "https://look.example.test").href;
+    },
     set textContent(value) { this._textContent = value; this.children = []; },
     get textContent() { return this._textContent; },
     get childElementCount() { return this.children.length; },
@@ -71,6 +88,9 @@ function coursePage({ failure, tasks = [], taskReady, snapshot, lectureItems, de
       TaskCenter: { ready: taskReady || (failure === "tasks" ? Promise.reject(new Error("tasks unavailable")) : Promise.resolve(tasks)), refresh: () => failure === "tasks" ? Promise.reject(new Error("tasks unavailable")) : Promise.resolve(tasks) },
       addEventListener(name, handler) { listeners[name] = handler; },
       setTimeout() {},
+      intervals: new Map(),
+      setInterval(callback, delay) { const id = this.intervals.size + 1; this.intervals.set(id, { callback, delay }); return id; },
+      clearInterval(id) { this.intervals.delete(id); },
       confirm: () => true,
     },
     fetch: async (url) => {
@@ -96,6 +116,7 @@ function coursePage({ failure, tasks = [], taskReady, snapshot, lectureItems, de
       const path = url.split("?")[0];
       const kind = path.endsWith("/lecture-results") ? "statuses" : path === "/api/look/courses" ? "courses" : path === "/api/look/active-account" ? "account" : "lectures";
       if (failure === kind) return { ok: false, status: 503, json: async () => ({ success: false, message: `${kind} unavailable` }) };
+      if (kind === "statuses" && onStatusesRequest) return onStatusesRequest();
       if (kind === "statuses" && delayedStatuses) return { ok: true, json: () => delayedStatuses };
       const data = kind === "lectures" ? { account_id: "account-a", source: lectureSource, lectures: lectureItems || [{ id: "lecture", title: "Lecture", has_replay: true }] }
         : kind === "statuses" ? { results: {} }
@@ -110,6 +131,31 @@ function coursePage({ failure, tasks = [], taskReady, snapshot, lectureItems, de
   vm.runInNewContext(source, context);
   return { context, elements, listeners, requests, async settle() { await new Promise(setImmediate); } };
 }
+
+function setSandboxClock(context, now) {
+  vm.runInContext(`Date.now = () => ${Number(now)};`, context);
+}
+
+test("course links to active notes whose lectures are absent from the current list", async () => {
+  let finishStatuses;
+  const delayedStatuses = new Promise((resolve) => { finishStatuses = resolve; });
+  const page = coursePage({ delayedStatuses });
+  await page.settle();
+  assert.equal(page.elements["#lookUnlistedNotes"].hidden, true);
+
+  finishStatuses({ success: true, data: { account_id: "account-a", results: {
+    lecture: { note_status: "active", note_id: "current-note", note_title: "当前课次" },
+    archived: { note_status: "active", note_id: "older-note", note_title: "原课次笔记" },
+    deleted: { note_status: "deleted", note_id: "deleted-note" },
+  } } });
+  await page.settle();
+
+  assert.equal(page.elements["#lookUnlistedNotes"].hidden, false);
+  const items = page.elements["#lookUnlistedNoteLinks"].children;
+  assert.equal(items.length, 1);
+  assert.equal(items[0].children[0].textContent, "原课次笔记");
+  assert.equal(items[0].children[0].getAttribute("href"), "/notes/older-note?from=course");
+});
 
 test("opening a course distinguishes an unpublished outline from a failed read", async () => {
   const empty = coursePage();
@@ -164,7 +210,7 @@ test("the cached outline link and counts appear before refresh and update if the
   assert.equal(elements["#lookReviewGenerate"].textContent, "更新课程提纲");
   assert.equal(elements["#lookReviewGenerate"].disabled, true);
   assert.equal(elements["#lookReviewLink"].hidden, false);
-  assert.equal(elements["#lookReviewLink"].href, outlineUrl);
+  assert.equal(elements["#lookReviewLink"].getAttribute("href"), outlineUrl);
   assert.equal(elements["#lookReviewLinkUnavailable"].hidden, true);
   assert.equal(elements["#lookReviewCoverage"].textContent, "已纳入 1 节 · 0 节可加入 · 0 节缺笔记");
 
@@ -274,10 +320,10 @@ test("replay links follow the account that supplied each lecture list", async ()
   const items = [{ id: "lecture", has_replay: true }, { id: "missing", has_replay: false }];
   const page = coursePage({ snapshot: { account_id: "cached-account", lectures: items }, lectureItems: items });
   const [available, missing] = page.elements["#lookLectures"].children;
-  assert.equal(available._look.replay.href, "/look/accounts/cached-account/courses/course/lectures/lecture/replay");
+  assert.equal(available._look.replay.getAttribute("href"), "/look/accounts/cached-account/courses/course/lectures/lecture/replay");
   assert.equal(missing._look.replay.hidden, true);
   await page.settle();
-  assert.equal(available._look.replay.href, "/look/accounts/cached-account/courses/course/lectures/lecture/replay");
+  assert.equal(available._look.replay.getAttribute("href"), "/look/accounts/cached-account/courses/course/lectures/lecture/replay");
   assert.equal(page.requests.some((url) => url.endsWith("/replay")), false);
 });
 
@@ -312,8 +358,216 @@ test("one changed task updates only its matching row", async () => {
   const secondAction = second._look.view;
   page.listeners["task-center:updated"]({ detail: [{ status: "running", source: { account_id: "account-a", course_id: "course", lecture_id: "two" } }] });
   assert.equal(first._look.view, firstAction);
-  assert.notEqual(second._look.view, secondAction);
+  // The second row's Note link keeps its target (none); its busy state shows on
+  // the operation buttons instead of replacing the link node.
+  assert.equal(second._look.view, secondAction);
   assert.equal(second._look.process.className.includes("unavailable"), true);
+  assert.equal(second._look.regenerate.className.includes("unavailable"), true);
+});
+
+test("a waiting_retry task keeps its lecture busy, shows the countdown and retry attempt, and keeps counting down", async () => {
+  let finishStatuses;
+  const page = coursePage({
+    tasks: [{ status: "running", source: { account_id: "account-a", course_id: "course", lecture_id: "lecture" } }],
+    delayedStatuses: new Promise((resolve) => { finishStatuses = resolve; }),
+  });
+  await page.settle();
+  finishStatuses({ success: true, data: { results: {
+    lecture: { note_status: "active", note_id: "old-note", has_processing_history: true },
+  } } });
+  await page.settle();
+  const row = page.elements["#lookLectures"].children[0];
+  assert.equal(row._look.taskStatus.hidden, true);
+  assert.equal(row._look.taskStatus.textContent, "");
+  // The old Note stays readable while a new task waits to retry.
+  assert.equal(row._look.view.getAttribute("href"), "/notes/old-note?from=course");
+  const oldNoteLink = row._look.view;
+  const viewAction = row._look.viewAction;
+  const requestCount = page.requests.length;
+
+  let nowMs = 1_800_000_000_000;
+  setSandboxClock(page.context, nowMs);
+  try {
+    const waiting = { id: "task", status: "waiting_retry", source: { account_id: "account-a", course_id: "course", lecture_id: "lecture" },
+      progress: { message: "等待转写服务恢复", detail: "进度已保存，无需重新上传音频" },
+      waiting_retry: { next_at: nowMs / 1000 + 10, retry_count: 2, retry_limit: 3, delay_seconds: 20 } };
+    page.listeners["task-center:updated"]({ detail: [waiting] });
+    assert.equal(row._look.taskStatus.hidden, false);
+    // Entering the wait state repaints the wait text only: the action area and
+    // its old Note link keep their identity and no request is sent.
+    assert.equal(row._look.viewAction, viewAction);
+    assert.equal(row._look.view, oldNoteLink);
+    assert.equal(row._look.viewAction.children[0], oldNoteLink);
+    assert.equal(page.requests.length, requestCount);
+    assert.equal(row._look.taskStatus.textContent, "进度已保存，无需重新上传音频 · 第 2/3 次 · 10 秒后自动重试");
+    assert.equal(row._look.process.className.includes("unavailable"), true);
+    assert.equal(page.elements["#lookLectures"].children[0], row);
+    assert.deepEqual([...page.context.window.intervals.values()].map(({ delay }) => delay), [1000]);
+
+    nowMs += 4000;
+    setSandboxClock(page.context, nowMs);
+    page.context.window.intervals.get(1).callback();
+    assert.equal(row._look.taskStatus.textContent, "进度已保存，无需重新上传音频 · 第 2/3 次 · 6 秒后自动重试");
+
+    // The tick repaints only the wait text: the action area and its focused
+    // Note link keep their identity and no request is sent.
+    assert.equal(row._look.viewAction, viewAction);
+    assert.equal(row._look.viewAction.children[0], oldNoteLink);
+    assert.equal(row._look.view, oldNoteLink);
+    assert.equal(oldNoteLink.getAttribute("href"), "/notes/old-note?from=course");
+    assert.equal(page.requests.length, requestCount);
+    assert.equal(page.context.window.intervals.size, 1);
+
+    page.listeners["task-center:updated"]({ detail: [{ ...waiting, status: "completed" }] });
+    assert.equal(row._look.taskStatus.hidden, true);
+    assert.equal(row._look.taskStatus.textContent, "");
+    assert.equal(page.context.window.intervals.size, 0);
+  } finally {
+    vm.runInContext("delete Date.now;", page.context);
+  }
+});
+
+test("a Note result arriving after the wait state links the existing view button and a same-target retry switch keeps the link node", async () => {
+  let finishStatuses;
+  const nowMs = 1_800_000_000_000;
+  const page = coursePage({
+    tasks: [{ status: "waiting_retry", source: { account_id: "account-a", course_id: "course", lecture_id: "lecture" },
+      waiting_retry: { next_at: nowMs / 1000 + 10, retry_count: 1, retry_limit: 3 } }],
+    delayedStatuses: new Promise((resolve) => { finishStatuses = resolve; }),
+  });
+  setSandboxClock(page.context, nowMs);
+  await page.settle();
+  try {
+    const row = page.elements["#lookLectures"].children[0];
+    const viewAction = row._look.viewAction;
+    const requestCount = page.requests.length;
+    // The wait state was rendered before any Note result: the view action is an
+    // unlinked button that explains the absence.
+    const unlinked = row._look.view;
+    assert.equal(unlinked.href, undefined);
+    assert.equal(unlinked.type, "button");
+    assert.equal(viewAction.children[0], unlinked);
+    assert.equal(row._look.taskStatus.hidden, false);
+    assert.equal(row._look.taskStatus.textContent, "等待转写服务恢复 · 第 1/3 次 · 10 秒后自动重试");
+    assert.equal(page.context.window.intervals.size, 1);
+
+    // The old Note result arrives while the task still waits: the same slot now
+    // holds a real link to that Note instead of the unlinked button, and the
+    // countdown keeps running without a new request.
+    finishStatuses({ success: true, data: { results: {
+      lecture: { note_status: "active", note_id: "old-note", has_processing_history: true },
+    } } });
+    await page.settle();
+    const link = row._look.view;
+    assert.notEqual(link, unlinked);
+    assert.equal(viewAction.children[0], link);
+    assert.equal(viewAction.children.length, 1);
+    assert.equal(link.getAttribute("href"), "/notes/old-note?from=course");
+    assert.equal(link.textContent, "查看笔记");
+    assert.equal(row._look.taskStatus.hidden, false);
+    assert.equal(row._look.process.className.includes("unavailable"), true);
+    assert.equal(page.requests.length, requestCount);
+    setSandboxClock(page.context, nowMs + 4000);
+    page.context.window.intervals.get(1).callback();
+    assert.equal(row._look.taskStatus.textContent, "等待转写服务恢复 · 第 1/3 次 · 6 秒后自动重试");
+    assert.equal(row._look.view, link);
+    assert.equal(page.requests.length, requestCount);
+
+    // The due retry flips the same task back to running: the Note target is
+    // unchanged, so the mounted link node (and any keyboard focus on it) stays.
+    // The browser resolves a.href to an absolute URL; the raw attribute keeps the
+    // relative path the row compares against.
+    assert.equal(link.href, "https://look.example.test/notes/old-note?from=course");
+    assert.equal(link.getAttribute("href"), "/notes/old-note?from=course");
+    page.listeners["task-center:updated"]({ detail: [{ id: "task", status: "running",
+      source: { account_id: "account-a", course_id: "course", lecture_id: "lecture" } }] });
+    assert.equal(row._look.view, link);
+    assert.equal(viewAction.children[0], link);
+    assert.equal(link.href, "https://look.example.test/notes/old-note?from=course");
+    assert.equal(link.getAttribute("href"), "/notes/old-note?from=course");
+    assert.equal(row._look.taskStatus.hidden, true);
+    assert.equal(row._look.taskStatus.textContent, "");
+    assert.equal(row._look.process.className.includes("unavailable"), true);
+    assert.equal(page.requests.length, requestCount);
+
+    // A different Note target (a new result for the same lecture) arriving on
+    // the original page: the row stays mounted, the old link is replaced in the
+    // same slot and the new link points at the new Note.
+    const nextId = "new-note";
+    page.context.fetch = async (url) => {
+      page.requests.push(url);
+      const path = url.split("?")[0];
+      if (path.endsWith("/lecture-results")) {
+        return { ok: true, json: async () => ({ success: true, data: { results: {
+          lecture: { note_status: "active", note_id: nextId, has_processing_history: true },
+        } } }) };
+      }
+      if (path === "/api/look/active-account") {
+        return { ok: true, json: async () => ({ success: true, data: { account: { id: "account-a" } } }) };
+      }
+      if (path === "/api/look/courses") {
+        return { ok: true, json: async () => ({ success: true, data: { courses: [{ id: "course", name: "Course" }] } }) };
+      }
+      return { ok: true, json: async () => ({ success: true, data: {
+        account_id: "account-a", source: "enrolled", lectures: [{ id: "lecture", title: "Lecture", has_replay: true }],
+      } }) };
+    };
+    const beforeRefresh = page.requests.length;
+    await page.elements["#lookRefreshLectures"].click();
+    await page.settle();
+    assert.ok(page.requests.length > beforeRefresh);
+    assert.equal(page.elements["#lookLectures"].children[0], row);
+    const replaced = row._look.view;
+    assert.notEqual(replaced, link);
+    assert.equal(viewAction.children.length, 1);
+    assert.equal(viewAction.children[0], replaced);
+    assert.equal(replaced.textContent, "查看笔记");
+    assert.equal(replaced.getAttribute("href"), `/notes/${nextId}?from=course`);
+    assert.equal(replaced.href, `https://look.example.test/notes/${nextId}?from=course`);
+    assert.equal(row._look.taskStatus.hidden, true);
+    assert.equal(row._look.process.className.includes("unavailable"), true);
+    page.listeners["task-center:updated"]({ detail: [] });
+    assert.equal(page.context.window.intervals.size, 0);
+  } finally {
+    vm.runInContext("delete Date.now;", page.context);
+  }
+});
+
+test("a waiting_retry review task keeps the outline controls busy and shows its next attempt", async () => {
+  const lectureItems = [{ id: "known" }];
+  let finishReview;
+  const delayedReview = new Promise((resolve) => { finishReview = resolve; });
+  const tasks = [{ id: "review", task_type: "course_review", status: "running",
+    source: { account_id: "account-a", course_id: "course" }, progress: { detail: "" } }];
+  const page = coursePage({ lectureItems, delayedReview, tasks, snapshot: {
+    account_id: "account-a", lectures: lectureItems,
+    review: { revision: 0, lectures: [{ lecture_id: "known", state: "available" }] },
+  } });
+  finishReview({ success: true, data: { revision: 0, lectures: [{ lecture_id: "known", state: "available" }] } });
+  await page.settle();
+  const nowMs = 1_800_000_000_000;
+  setSandboxClock(page.context, nowMs);
+  try {
+    page.listeners["task-center:updated"]({ detail: [{ ...tasks[0], status: "waiting_retry",
+      waiting_retry: { next_at: nowMs / 1000 + 30, retry_count: 1, retry_limit: 3 } }] });
+    const progress = page.elements["#lookReviewProgress"].textContent;
+    assert.match(progress, /等待转写服务恢复/);
+    assert.match(progress, /第 1\/3 次 · 30 秒后自动重试/);
+    assert.equal(page.elements["#lookReviewTask"].hidden, false);
+    assert.equal(page.elements["#lookReviewRetry"].hidden, true);
+    assert.equal(page.elements["#lookReviewGenerate"].disabled, true);
+    assert.equal(page.elements["#lookReviewSelectAll"].disabled, true);
+    assert.equal(page.context.window.intervals.size, 1);
+    const progressNode = page.elements["#lookReviewProgress"];
+    const requests = page.requests.length;
+    setSandboxClock(page.context, nowMs + 5000);
+    page.context.window.intervals.get(1).callback();
+    assert.match(progressNode.textContent, /第 1\/3 次 · 25 秒后自动重试/);
+    assert.equal(page.elements["#lookReviewProgress"], progressNode);
+    assert.equal(page.requests.length, requests);
+  } finally {
+    vm.runInContext("delete Date.now;", page.context);
+  }
 });
 
 test("one changed result patches only its matching row", async () => {
@@ -332,7 +586,7 @@ test("one changed result patches only its matching row", async () => {
   assert.equal(page.elements["#lookLectures"].children[1], second);
   assert.equal(first._look.view, firstAction);
   assert.notEqual(second._look.view, secondAction);
-  assert.equal(second._look.view.href, "/notes/note-two?from=course");
+  assert.equal(second._look.view.getAttribute("href"), "/notes/note-two?from=course");
 });
 
 test("empty cached lecture list inserts 24 rows when refresh returns lectures", async () => {
@@ -386,7 +640,10 @@ function setup({ result = {}, task, replay = true, confirm = true, request } = {
     children: [],
     append(...items) { this.children.push(...items); },
     replaceChildren() { this.children = []; },
-    setAttribute(name, value) { this[name] = value; },
+    setAttribute(name, value) { if (name === "href") this._attributes = { ...this._attributes, href: String(value) }; else this[name] = value; },
+    getAttribute(name) { return this._attributes?.[name] ?? null; },
+    get href() { const raw = this.getAttribute("href"); return raw === null ? undefined : new URL(raw, "https://look.example.test").href; },
+    set href(value) { this.setAttribute("href", value); },
     addEventListener(event, handler) { this[event] = handler; },
   }) };
   context.courseId = "course";
@@ -427,9 +684,9 @@ test("deleted Note restores exactly through restore endpoint without starting ge
   assert.equal(requests[0].url, "/api/look/courses/course/lectures/lecture/note/restore");
   assert.equal(requests[0].options.method, "POST");
   assert.equal(row._look.noteAction.children[0].textContent, "删除笔记");
-  assert.equal(row._look.view.href, "/notes/restored?from=course");
+  assert.equal(row._look.view.getAttribute("href"), "/notes/restored?from=course");
   context.updateRow(row);
-  assert.equal(row._look.view.href, "/notes/restored?from=course");
+  assert.equal(row._look.view.getAttribute("href"), "/notes/restored?from=course");
 });
 
 test("missing Note with recoverable artifacts can be restored before regenerating", async () => {
@@ -442,7 +699,7 @@ test("missing Note with recoverable artifacts can be restored before regeneratin
   await row._look.noteAction.children[0].click();
   assert.equal(requests.length, 1);
   assert.match(requests[0].url, /\/note\/restore$/);
-  assert.equal(row._look.view.href, "/notes/restored?from=course");
+  assert.equal(row._look.view.getAttribute("href"), "/notes/restored?from=course");
 });
 
 test("deleted and active Notes regenerate without replay, force payload, or restore", async () => {
@@ -494,7 +751,7 @@ test("active tasks keep business labels and explain conflicting clicks", async (
     assert.equal(requests.length, 0);
   }
   const { row } = setup({ task: { status: "running" }, result: { note_status: "active", note_id: "old" } });
-  assert.equal(row._look.view.href, "/notes/old?from=course");
+  assert.equal(row._look.view.getAttribute("href"), "/notes/old?from=course");
 });
 
 test("processing result blocks every operation even before task snapshot arrives", async () => {
@@ -558,7 +815,7 @@ test("first processing still uses process and valid old generation remains acces
   const { row } = setup({ result: { processing_status: "failed", note_status: "active", note_id: "old", message: "Old generation preserved" } });
   assert.equal(row._look.process.textContent, "重新处理");
   assert.equal(row._look.meta, undefined);
-  assert.equal(row._look.view.href, "/notes/old?from=course");
+  assert.equal(row._look.view.getAttribute("href"), "/notes/old?from=course");
 });
 
 test("fixed actions remain present without artifacts and explain why unavailable", async () => {
@@ -626,7 +883,7 @@ test("stale restore errors surface backend reason and refresh the lecture result
   assert.match(context.message, /已由其他操作恢复/);
   assert.equal(requests.length, 2);
   assert.equal(requests[1].url, "/api/look/courses/course/lectures/lecture/result");
-  assert.equal(row._look.view.href, "/notes/restored?from=course");
+  assert.equal(row._look.view.getAttribute("href"), "/notes/restored?from=course");
   assert.equal(row._look.noteAction.children[0].textContent, "删除笔记");
 });
 
@@ -744,7 +1001,7 @@ test("a searched class opened from search keeps the shared notes, replay and rev
 
   const row = page.elements["#lookLectures"].children[0];
   assert.equal(row._look.choice.hidden, false);
-  assert.equal(row._look.replay.href, "/look/search/courses/course/lectures/l1/replay?account=account-a");
+  assert.equal(row._look.replay.getAttribute("href"), "/look/search/courses/course/lectures/l1/replay?account=account-a");
   assert.equal(row._look.process.className.includes("unavailable"), true);
   assert.equal(page.elements["#lookReviewGenerate"].hidden, false);
   assert.ok(page.requests.some((url) => url.includes("/review-outline")));
@@ -765,7 +1022,7 @@ test("a searched teaching class lists live lectures without membership requests"
   assert.equal(rows.length, 2);
   assert.equal(rows[0]._look.title.textContent, "2026-09-15");
   assert.equal(rows[0]._look.status.textContent, "第 3-4 节 · 可回放");
-  assert.equal(rows[0]._look.replay.href, "/look/search/courses/course/lectures/l1/replay");
+  assert.equal(rows[0]._look.replay.getAttribute("href"), "/look/search/courses/course/lectures/l1/replay");
   assert.equal(rows[0]._look.replay.hidden, false);
   assert.equal(rows[1]._look.status.textContent, "暂未提供录像");
   assert.equal(rows[1]._look.replay.hidden, true);

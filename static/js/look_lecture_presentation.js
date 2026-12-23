@@ -93,5 +93,33 @@
     return [fact, running ? `正在${action || "处理"}` : failed ? recent : ""].filter(Boolean).join(" · ");
   }
 
-  root.LookLecturePresentation = { activeResult, displayStage, formatLectureTitle, formatSemester, formatSequenceLabel, noteId, noteLabel, replayStatusLabel, statusOf, statusText };
+  // A deferred Bcut query (HTTP 412) is still the same active task: show the
+  // wait countdown and which automatic retry comes next, never a retry button.
+  function retrySeconds(waiting, nowSeconds) {
+    const nextAt = Number(waiting?.next_at);
+    if (!Number.isFinite(nextAt)) return 0;
+    const now = nowSeconds === undefined || nowSeconds === null ? Date.now() / 1000 : Number(nowSeconds);
+    return Math.max(0, Math.ceil(nextAt - (Number.isFinite(now) ? now : Date.now() / 1000)));
+  }
+
+  function retryCountdown(waiting, nowSeconds) {
+    return `${retrySeconds(waiting, nowSeconds)} 秒后自动重试`;
+  }
+
+  function retryAttempt(waiting) {
+    const count = Number(waiting?.retry_count);
+    const limit = Number(waiting?.retry_limit);
+    if (!Number.isInteger(count) || !Number.isInteger(limit) || count < 1 || limit < count) return "";
+    return `第 ${count}/${limit} 次`;
+  }
+
+  function waitingRetryText(task, nowSeconds) {
+    const waiting = task?.status === "waiting_retry" && task.waiting_retry && typeof task.waiting_retry === "object"
+      ? task.waiting_retry : null;
+    if (!waiting) return "";
+    const detail = task.progress?.detail || "等待转写服务恢复";
+    return [detail, retryAttempt(waiting), retryCountdown(waiting, nowSeconds)].filter(Boolean).join(" · ");
+  }
+
+  root.LookLecturePresentation = { activeResult, displayStage, formatLectureTitle, formatSemester, formatSequenceLabel, noteId, noteLabel, replayStatusLabel, retryAttempt, retryCountdown, retrySeconds, statusOf, statusText, waitingRetryText };
 }(globalThis));
